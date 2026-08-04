@@ -1,0 +1,13 @@
+# Compilation Rust
+/target/
+
+# Données MNIST
+/mnist/
+
+# Modèles entraînés
+/*.bin
+/*.bin.*
+
+# Fichiers d’éditeur
+*.swp
+*~
