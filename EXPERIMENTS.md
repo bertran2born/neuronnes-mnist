@@ -40,3 +40,20 @@ sigmoid outputs together and does not learn useful class discrimination.
 - Release runtime: 3.733 seconds (down from 4.634 seconds)
 - Validation: IDX magic numbers, counts, 28x28 dimensions, exact file lengths,
   labels, and indices are checked before use
+
+## Xavier initialization in isolation
+
+- Model state: fresh; seed 42
+- Mathematical configuration: original sigmoid outputs and squared error
+- Initialization: layer-wise Xavier uniform with zero biases
+  (`+-0.08638684` for 784->20, `+-0.44721360` for 20->10)
+- Initial test: loss 1.571843, 1,049/10,000 correct (10.49%)
+- Final training: loss 0.922996, 5,465/55,000 correct (9.94%)
+- Final validation: loss 0.923966, 493/5,000 correct (9.86%)
+- Final test: loss 0.921850, 1,032/10,000 correct (10.32%)
+- Outputs: finite; parameters changed, confirming a nonzero accumulated gradient
+- Release runtime: 3.960 seconds
+
+Xavier is numerically stable but cannot fix the original loss/output/training
+pipeline by itself. The small validation regression is not catastrophic and no
+loss explosion or non-finite value occurred.

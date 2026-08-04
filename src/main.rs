@@ -309,19 +309,37 @@ fn initialise_poids() -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     (poids, biais)
 }
 
-fn initialise_poids_frais(seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+#[derive(Clone, Copy)]
+enum Initialisation {
+    Legacy,
+    Xavier,
+}
+
+fn initialise_poids_frais(
+    seed: u64,
+    initialisation: Initialisation,
+) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     let mut generateur = StdRng::seed_from_u64(seed);
     let poids = (0..T_CERVEAU - 1)
         .map(|i| {
+            let limite = match initialisation {
+                Initialisation::Legacy => INTERVALLE_DEPART,
+                Initialisation::Xavier => (6.0 / (CERVEAU[i] + CERVEAU[i + 1]) as f64).sqrt(),
+            };
             (0..CERVEAU[i] * CERVEAU[i + 1])
-                .map(|_| generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
+                .map(|_| generateur.random_range(-limite..=limite))
                 .collect()
         })
         .collect();
     let biais = (0..T_CERVEAU - 1)
         .map(|i| {
             (0..CERVEAU[i + 1])
-                .map(|_| generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
+                .map(|_| match initialisation {
+                    Initialisation::Legacy => {
+                        generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART)
+                    }
+                    Initialisation::Xavier => 0.0,
+                })
                 .collect()
         })
         .collect();
@@ -524,16 +542,30 @@ fn evaluer_baseline(
     Ok(())
 }
 
-fn baseline() -> io::Result<()> {
+fn baseline(initialisation: Initialisation) -> io::Result<()> {
     let debut = std::time::Instant::now();
     let entrainement = Dataset::load("mnist/image_entrainement", "mnist/etiquette_entrainement")?;
     let test = Dataset::load("mnist/image_test", "mnist/etiquette_test")?;
-    let (mut poids, mut biais) = initialise_poids_frais(SEED);
-    println!(
-        "baseline fresh | seed {SEED} | sigmoid + squared error | init ±{INTERVALLE_DEPART:.8}"
-    );
+    let (mut poids, mut biais) = initialise_poids_frais(SEED, initialisation);
+    match initialisation {
+        Initialisation::Legacy => println!(
+            "baseline fresh | seed {SEED} | sigmoid + squared error | init ±{INTERVALLE_DEPART:.8}"
+        ),
+        Initialisation::Xavier => println!(
+            "xavier fresh | seed {SEED} | sigmoid + squared error | limits ±{:.8}, ±{:.8} | zero biases",
+            (6.0 / (CERVEAU[0] + CERVEAU[1]) as f64).sqrt(),
+            (6.0 / (CERVEAU[1] + CERVEAU[2]) as f64).sqrt()
+        ),
+    }
     evaluer_baseline(&poids, &biais, "initial", 0, NB_CHIFFRE[2], &test)?;
+    let poids_initiaux = poids.clone();
     retro_propa_deterministe(&mut poids, &mut biais, SEED, &entrainement)?;
+    let gradient_non_nul = poids
+        .iter()
+        .flatten()
+        .zip(poids_initiaux.iter().flatten())
+        .any(|(apres, avant)| apres != avant);
+    println!("parameters changed (nonzero accumulated gradient): {gradient_non_nul}");
     evaluer_baseline(&poids, &biais, "train", 0, TRAIN_COUNT, &entrainement)?;
     evaluer_baseline(
         &poids,
@@ -659,8 +691,10 @@ fn test(poids: &[Vec<f64>], biais: &[Vec<f64>], nb_test: usize) -> io::Result<()
 }
 
 fn main() -> io::Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("baseline") {
-        return baseline();
+    match std::env::args().nth(1).as_deref() {
+        Some("baseline") => return baseline(Initialisation::Legacy),
+        Some("xavier-baseline") => return baseline(Initialisation::Xavier),
+        _ => {}
     }
     let (mut poids, mut biais) = initialise_poids();
     if TEST != 0 {
