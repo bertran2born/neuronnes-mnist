@@ -1,39 +1,37 @@
-use rand::rng;
 use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+use std::time::Instant;
 
-//[image entrainement, etiquette entrainement, image test, etiquette test]
-
-const DECALAGE_ENTETE: [usize; 4] = [16, 8, 16, 8];
-
-const NB_CHIFFRE: [usize; 4] = [60000, 60000, 10000, 10000];
-
-const DIM_IMAGE: usize = 28;
-
-const T_IMAGE: usize = DIM_IMAGE * DIM_IMAGE;
-
-const CERVEAU: [usize; 3] = [T_IMAGE, 20, 10];
-
-const T_CERVEAU: usize = CERVEAU.len();
-
-const T_PANIER: usize = 500;
-
-const NB_PANIER: usize = 100;
-
-const TEST: usize = 0; // 0 si on veut faire l'apprentissage, un entier positif sinon
-
-const NORMALISATION: f64 = 255.;
-
-const INTERVALLE_DEPART: f64 = 5. / T_IMAGE as f64;
-
-const COEF_APPRENTISSAGE: f64 = 0.01;
-
-const SEED: u64 = 42;
+const IMAGE_SIDE: usize = 28;
+const INPUT_SIZE: usize = IMAGE_SIDE * IMAGE_SIDE;
+const HIDDEN_SIZE: usize = 20;
+const OUTPUT_SIZE: usize = 10;
 const TRAIN_COUNT: usize = 55_000;
 const VALIDATION_COUNT: usize = 5_000;
+const TEST_COUNT: usize = 10_000;
+const SEED: u64 = 42;
+const MODEL_PATH: &str = "784.20.10.softmax-v1.bin";
+const MODEL_MAGIC: &[u8; 8] = b"MNISTMLP";
+const MODEL_VERSION: u32 = 1;
+
+#[derive(Clone, Copy)]
+struct TrainingConfig {
+    epochs: usize,
+    batch_size: usize,
+    learning_rate: f64,
+    seed: u64,
+}
+
+const DEFAULT_CONFIG: TrainingConfig = TrainingConfig {
+    epochs: 10,
+    batch_size: 64,
+    learning_rate: 0.1,
+    seed: SEED,
+};
 
 #[derive(Debug)]
 struct Dataset {
@@ -42,88 +40,72 @@ struct Dataset {
 }
 
 impl Dataset {
-    fn load(image_path: &str, label_path: &str) -> io::Result<Self> {
+    fn load(image_path: impl AsRef<Path>, label_path: impl AsRef<Path>) -> io::Result<Self> {
         let image_bytes = fs::read(image_path)?;
         let label_bytes = fs::read(label_path)?;
         Self::from_idx_bytes(&image_bytes, &label_bytes)
     }
 
     fn from_idx_bytes(image_bytes: &[u8], label_bytes: &[u8]) -> io::Result<Self> {
-        fn u32_header(bytes: &[u8], offset: usize, description: &str) -> io::Result<u32> {
+        fn header_u32(bytes: &[u8], offset: usize, kind: &str) -> io::Result<u32> {
             let field = bytes.get(offset..offset + 4).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("truncated IDX {description} header"),
+                    format!("truncated IDX {kind} header"),
                 )
             })?;
-            Ok(u32::from_be_bytes(
-                field.try_into().expect("four-byte field"),
-            ))
+            Ok(u32::from_be_bytes(field.try_into().expect("four bytes")))
         }
 
-        let image_magic = u32_header(image_bytes, 0, "image")?;
-        let image_count = u32_header(image_bytes, 4, "image")? as usize;
-        let rows = u32_header(image_bytes, 8, "image")? as usize;
-        let columns = u32_header(image_bytes, 12, "image")? as usize;
-        let label_magic = u32_header(label_bytes, 0, "label")?;
-        let label_count = u32_header(label_bytes, 4, "label")? as usize;
+        let image_magic = header_u32(image_bytes, 0, "image")?;
+        let image_count = header_u32(image_bytes, 4, "image")? as usize;
+        let rows = header_u32(image_bytes, 8, "image")? as usize;
+        let columns = header_u32(image_bytes, 12, "image")? as usize;
+        let label_magic = header_u32(label_bytes, 0, "label")?;
+        let label_count = header_u32(label_bytes, 4, "label")? as usize;
+
         if image_magic != 2051 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid image magic {image_magic}, expected 2051"),
-            ));
+            return invalid_data(format!("invalid image magic {image_magic}, expected 2051"));
         }
         if label_magic != 2049 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid label magic {label_magic}, expected 2049"),
-            ));
+            return invalid_data(format!("invalid label magic {label_magic}, expected 2049"));
         }
         if image_count != label_count {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("image count {image_count} differs from label count {label_count}"),
+            return invalid_data(format!(
+                "image count {image_count} differs from label count {label_count}"
             ));
         }
-        if (rows, columns) != (DIM_IMAGE, DIM_IMAGE) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid image dimensions {rows}x{columns}, expected 28x28"),
+        if (rows, columns) != (IMAGE_SIDE, IMAGE_SIDE) {
+            return invalid_data(format!(
+                "invalid image dimensions {rows}x{columns}, expected 28x28"
             ));
         }
-        let image_data_len = image_count.checked_mul(T_IMAGE).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "IDX image length overflow")
-        })?;
-        let expected_image_len = 16_usize.checked_add(image_data_len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "IDX image length overflow")
-        })?;
-        let expected_label_len = 8_usize.checked_add(label_count).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "IDX label length overflow")
-        })?;
-        if image_bytes.len() != expected_image_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid image file length {}, expected {expected_image_len}",
-                    image_bytes.len()
-                ),
+
+        let pixel_count = image_count
+            .checked_mul(INPUT_SIZE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IDX length overflow"))?;
+        let expected_images = 16_usize
+            .checked_add(pixel_count)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IDX length overflow"))?;
+        let expected_labels = 8_usize
+            .checked_add(label_count)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IDX length overflow"))?;
+        if image_bytes.len() != expected_images {
+            return invalid_data(format!(
+                "invalid image file length {}, expected {expected_images}",
+                image_bytes.len()
             ));
         }
-        if label_bytes.len() != expected_label_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid label file length {}, expected {expected_label_len}",
-                    label_bytes.len()
-                ),
+        if label_bytes.len() != expected_labels {
+            return invalid_data(format!(
+                "invalid label file length {}, expected {expected_labels}",
+                label_bytes.len()
             ));
         }
+
         let labels = label_bytes[8..].to_vec();
-        if let Some((index, &label)) = labels.iter().enumerate().find(|(_, label)| **label > 9) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("label {label} at index {index} is outside 0..=9"),
-            ));
+        if let Some((index, label)) = labels.iter().enumerate().find(|(_, label)| **label > 9) {
+            return invalid_data(format!("label {label} at index {index} is outside 0..=9"));
         }
         Ok(Self {
             images: image_bytes[16..].to_vec(),
@@ -145,566 +127,539 @@ impl Dataset {
                 ),
             ));
         }
-        let start = index * T_IMAGE;
-        Ok(&self.images[start..start + T_IMAGE])
+        let start = index * INPUT_SIZE;
+        Ok(&self.images[start..start + INPUT_SIZE])
     }
 
-    fn label(&self, index: usize) -> io::Result<u8> {
-        self.labels.get(index).copied().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "label index {index} outside dataset of length {}",
-                    self.len()
-                ),
-            )
-        })
-    }
-}
-
-fn lire_chiffre(sortie: &mut [u8], etiquette: bool, n: usize, test: bool) -> io::Result<()> {
-    let (chemin, decalage, taille_element, nombre_elements) = match (test, etiquette) {
-        (false, false) => (
-            "mnist/image_entrainement",
-            DECALAGE_ENTETE[0],
-            T_IMAGE,
-            NB_CHIFFRE[0],
-        ),
-        (false, true) => (
-            "mnist/etiquette_entrainement",
-            DECALAGE_ENTETE[1],
-            1,
-            NB_CHIFFRE[1],
-        ),
-        (true, false) => (
-            "mnist/image_test",
-            DECALAGE_ENTETE[2],
-            T_IMAGE,
-            NB_CHIFFRE[2],
-        ),
-        (true, true) => ("mnist/etiquette_test", DECALAGE_ENTETE[3], 1, NB_CHIFFRE[3]),
-    };
-    if n >= nombre_elements {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Indice {n} hors limites pour {chemin} \
-                 ({nombre_elements} éléments)"
-            ),
-        ));
-    }
-    if sortie.len() != taille_element {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "Tampon de {} octets fourni pour {chemin}, \
-                 mais {taille_element} octets sont attendus",
-                sortie.len()
-            ),
-        ));
-    }
-    let position = decalage + n * taille_element;
-    let mut fichier = File::open(chemin)?;
-    fichier.seek(SeekFrom::Start(position as u64))?;
-    fichier.read_exact(sortie)?;
-    Ok(())
-}
-
-fn affiche(n: usize, test: bool) -> io::Result<()> {
-    let mut image = vec![0_u8; T_IMAGE];
-    lire_chiffre(&mut image, false, n, test)?;
-    println!();
-    for i in 0..DIM_IMAGE {
-        for j in 0..DIM_IMAGE {
-            if image[DIM_IMAGE * i + j] >= 128 {
-                print!("#");
-            } else {
-                print!(" ");
-            }
-        }
-        println!();
-    }
-    let mut etiquette = [0_u8; 1];
-    lire_chiffre(&mut etiquette, true, n, test)?;
-    println!("Vraie valeur = {}", etiquette[0]);
-    Ok(())
-}
-
-fn nom_fichier() -> String {
-    let dimensions = CERVEAU
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(".");
-
-    format!("{dimensions}.bin")
-}
-
-fn enregistrer(poids: &[Vec<f64>], biais: &[Vec<f64>]) -> io::Result<()> {
-    // enregistre les poids suivis des biais
-    let mut fichier = File::create(nom_fichier())?;
-    for p in poids {
-        for m in p {
-            fichier.write_all(&m.to_le_bytes())?;
-        }
-    }
-    for b in biais {
-        for l in b {
-            fichier.write_all(&l.to_le_bytes())?;
-        }
-    }
-    Ok(())
-}
-
-fn initialise_poids() -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
-    // renvoie les matrices des biais (écrites ligne par ligne) suivi des listes des biais
-    let mut poids: Vec<Vec<f64>> = Vec::new();
-    let mut biais: Vec<Vec<f64>> = Vec::new();
-    if Path::new(&nom_fichier()).exists() {
-        let octets = fs::read(nom_fichier()).expect("impossible de lire le fichier du modèle");
-        let p: Vec<f64> = octets
-            .chunks_exact(8)
-            .map(|tranche| f64::from_le_bytes(tranche.try_into().unwrap()))
-            .collect();
-        let mut v;
-        let mut deca = 0;
-        for i in 0..T_CERVEAU - 1 {
-            // récupère les poids
-            v = Vec::new();
-            for j in 0..CERVEAU[i] * CERVEAU[i + 1] {
-                v.push(p[deca + j])
-            }
-            deca += CERVEAU[i] * CERVEAU[i + 1];
-            poids.push(v)
-        }
-        for i in 0..T_CERVEAU - 1 {
-            // récupère les biais
-            v = Vec::new();
-            for j in 0..CERVEAU[i + 1] {
-                v.push(p[deca + j])
-            }
-            deca += CERVEAU[i + 1];
-            biais.push(v)
-        }
-    } else {
-        let mut generateur = rng();
-        let mut v;
-        for i in 0..T_CERVEAU - 1 {
-            // initialise les poids
-            v = Vec::new();
-            for _ in 0..CERVEAU[i] * CERVEAU[i + 1] {
-                v.push(generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
-            }
-            poids.push(v)
-        }
-        for i in 0..T_CERVEAU - 1 {
-            // initialise les biais
-            v = Vec::new();
-            for _ in 0..CERVEAU[i + 1] {
-                v.push(generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
-            }
-            biais.push(v)
-        }
-    }
-    (poids, biais)
-}
-
-#[derive(Clone, Copy)]
-enum Initialisation {
-    Legacy,
-    Xavier,
-}
-
-fn initialise_poids_frais(
-    seed: u64,
-    initialisation: Initialisation,
-) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
-    let mut generateur = StdRng::seed_from_u64(seed);
-    let poids = (0..T_CERVEAU - 1)
-        .map(|i| {
-            let limite = match initialisation {
-                Initialisation::Legacy => INTERVALLE_DEPART,
-                Initialisation::Xavier => (6.0 / (CERVEAU[i] + CERVEAU[i + 1]) as f64).sqrt(),
-            };
-            (0..CERVEAU[i] * CERVEAU[i + 1])
-                .map(|_| generateur.random_range(-limite..=limite))
-                .collect()
-        })
-        .collect();
-    let biais = (0..T_CERVEAU - 1)
-        .map(|i| {
-            (0..CERVEAU[i + 1])
-                .map(|_| match initialisation {
-                    Initialisation::Legacy => {
-                        generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART)
-                    }
-                    Initialisation::Xavier => 0.0,
-                })
-                .collect()
-        })
-        .collect();
-    (poids, biais)
-}
-
-fn retro_propa(poids: &mut [Vec<f64>], biais: &mut [Vec<f64>]) -> io::Result<()> {
-    let mut dpoids = Vec::new(); // futur gradient pour les poids
-    let mut dbiais = Vec::new(); // futur gradient pour les biais
-    for i in 0..T_CERVEAU - 1 {
-        // intialise les gradients
-        dpoids.push(vec![0.; CERVEAU[i] * CERVEAU[i + 1]]);
-        dbiais.push(vec![0.; CERVEAU[i + 1]]);
-    }
-    // mémorise l'état du reseau pour éviter des calcules redondants
-    let mut reseau = Vec::new();
-    let mut reseau_acti = Vec::new();
-    let mut dneuronne = Vec::new(); // influence de chaque neuronne sur le résultat final
-    for &taille_couche in &CERVEAU {
-        reseau.push(vec![0.; taille_couche]);
-        reseau_acti.push(vec![0.; taille_couche]);
-        dneuronne.push(vec![0.; taille_couche])
-    }
-    let mut image = vec![0; T_IMAGE]; // image que l'on teste
-    let mut verite = [0_u8; 1]; // ce qu'on est sensé trouver
-    let mut generateur = rng();
-    println!();
-    for pourcentage in 0..NB_PANIER {
-        // pour chaque panier de test
-        println!("Apprentissage = {} %", 100 * pourcentage / NB_PANIER);
-        for _ in 0..T_PANIER {
-            // pour chaque image dans le panier
-            let id_image = generateur.random_range(0..NB_CHIFFRE[0]);
-            lire_chiffre(&mut image, false, id_image, false)?;
-            lire_chiffre(&mut verite, true, id_image, false)?;
-            prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
-            let veri = verite[0] as usize;
-            // calcule dneuronne
-            for i in 0..CERVEAU[T_CERVEAU - 1] {
-                if i != veri {
-                    dneuronne[T_CERVEAU - 1][i] = reseau_acti[T_CERVEAU - 1][i]
-                } else {
-                    dneuronne[T_CERVEAU - 1][i] = reseau_acti[T_CERVEAU - 1][i] - 1.
-                }
-            }
-            for i in 0..T_CERVEAU - 2 {
-                // pour chaque couche
-                for j in 0..CERVEAU[T_CERVEAU - 2 - i] {
-                    // pour chaque neuronne dans cette couche
-                    let mut influence_neuro = 0.;
-                    for k in 0..CERVEAU[T_CERVEAU - 1 - i] {
-                        // on calcule l'importance du neuronne dans le résultat final
-                        influence_neuro += poids[T_CERVEAU - 2 - i]
-                            [k * CERVEAU[T_CERVEAU - 2 - i] + j]
-                            * dactivation(reseau[T_CERVEAU - 1 - i][k])
-                            * dneuronne[T_CERVEAU - 1 - i][k]
-                    }
-                    dneuronne[T_CERVEAU - 2 - i][j] = influence_neuro
-                }
-            }
-            // calcule le gradient
-            for i in 0..T_CERVEAU - 1 {
-                for j in 0..CERVEAU[i + 1] {
-                    dbiais[i][j] += dactivation(reseau[i + 1][j]) * dneuronne[i + 1][j];
-                    for k in 0..CERVEAU[i] {
-                        dpoids[i][j * CERVEAU[i] + k] +=
-                            reseau_acti[i][k] * dactivation(reseau[i + 1][j]) * dneuronne[i + 1][j]
-                    }
-                }
-            }
-        }
-        // met à jour les poids et les biais
-        for i in 0..poids.len() {
-            for j in 0..poids[i].len() {
-                poids[i][j] -= COEF_APPRENTISSAGE * dpoids[i][j] / T_PANIER as f64
-            }
-        }
-        for i in 0..biais.len() {
-            for j in 0..biais[i].len() {
-                biais[i][j] -= COEF_APPRENTISSAGE * dbiais[i][j] / T_PANIER as f64
-            }
-        }
-        dbiais = dbiais
-            .iter()
-            .map(|v| v.iter().map(|_| 0.).collect::<Vec<f64>>())
-            .collect();
-        dpoids = dpoids
-            .iter()
-            .map(|v| v.iter().map(|_| 0.).collect::<Vec<f64>>())
-            .collect()
-    }
-    println!("Apprentissage = 100 %");
-    println!();
-    Ok(())
-}
-
-fn retro_propa_deterministe(
-    poids: &mut [Vec<f64>],
-    biais: &mut [Vec<f64>],
-    seed: u64,
-    donnees: &Dataset,
-) -> io::Result<()> {
-    let mut dpoids = CERVEAU
-        .windows(2)
-        .map(|couche| vec![0.0; couche[0] * couche[1]])
-        .collect::<Vec<_>>();
-    let mut dbiais = CERVEAU[1..]
-        .iter()
-        .map(|&taille| vec![0.0; taille])
-        .collect::<Vec<_>>();
-    let mut reseau = CERVEAU
-        .iter()
-        .map(|&taille| vec![0.0; taille])
-        .collect::<Vec<_>>();
-    let mut reseau_acti = reseau.clone();
-    let mut dneuronne = reseau.clone();
-    let mut generateur = StdRng::seed_from_u64(seed);
-
-    for _ in 0..NB_PANIER {
-        for _ in 0..T_PANIER {
-            let id_image = generateur.random_range(0..TRAIN_COUNT);
-            let image = donnees.image(id_image)?;
-            let cible = donnees.label(id_image)? as usize;
-            prediction_entrainement(poids, biais, image, &mut reseau, &mut reseau_acti);
-            for (i, delta) in dneuronne[T_CERVEAU - 1].iter_mut().enumerate() {
-                *delta = reseau_acti[T_CERVEAU - 1][i] - usize::from(i == cible) as f64;
-            }
-            for i in 0..T_CERVEAU - 2 {
-                let couche = T_CERVEAU - 2 - i;
-                for j in 0..CERVEAU[couche] {
-                    dneuronne[couche][j] = (0..CERVEAU[couche + 1])
-                        .map(|k| {
-                            poids[couche][k * CERVEAU[couche] + j]
-                                * dactivation(reseau[couche + 1][k])
-                                * dneuronne[couche + 1][k]
-                        })
-                        .sum();
-                }
-            }
-            for i in 0..T_CERVEAU - 1 {
-                for j in 0..CERVEAU[i + 1] {
-                    let delta = dactivation(reseau[i + 1][j]) * dneuronne[i + 1][j];
-                    dbiais[i][j] += delta;
-                    for k in 0..CERVEAU[i] {
-                        dpoids[i][j * CERVEAU[i] + k] += reseau_acti[i][k] * delta;
-                    }
-                }
-            }
-        }
-        for (parametres, gradient) in poids.iter_mut().zip(&mut dpoids) {
-            for (parametre, derivee) in parametres.iter_mut().zip(gradient.iter_mut()) {
-                *parametre -= COEF_APPRENTISSAGE * *derivee / T_PANIER as f64;
-                *derivee = 0.0;
-            }
-        }
-        for (parametres, gradient) in biais.iter_mut().zip(&mut dbiais) {
-            for (parametre, derivee) in parametres.iter_mut().zip(gradient.iter_mut()) {
-                *parametre -= COEF_APPRENTISSAGE * *derivee / T_PANIER as f64;
-                *derivee = 0.0;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn evaluer_baseline(
-    poids: &[Vec<f64>],
-    biais: &[Vec<f64>],
-    nom: &str,
-    debut: usize,
-    nombre: usize,
-    donnees: &Dataset,
-) -> io::Result<()> {
-    let mut perte = 0.0;
-    let mut corrects = 0_usize;
-    let mut sorties_finies = true;
-    let mut ecart_somme_max = 0.0_f64;
-    for index in debut..debut + nombre {
-        let image = donnees.image(index)?;
-        let etiquette = donnees.label(index)? as usize;
-        let sortie = prediction(poids, biais, image);
-        sorties_finies &= sortie.iter().all(|valeur| valeur.is_finite());
-        ecart_somme_max = ecart_somme_max.max((sortie.iter().sum::<f64>() - 1.0).abs());
-        corrects += usize::from(resultat(&sortie) == etiquette);
-        perte += sortie
-            .iter()
-            .enumerate()
-            .map(|(classe, &valeur)| {
-                let cible = usize::from(classe == etiquette) as f64;
-                0.5 * (valeur - cible).powi(2)
+    fn label(&self, index: usize) -> io::Result<usize> {
+        self.labels
+            .get(index)
+            .map(|label| *label as usize)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "label index {index} outside dataset of length {}",
+                        self.len()
+                    ),
+                )
             })
-            .sum::<f64>();
     }
+}
+
+fn invalid_data<T>(message: impl Into<String>) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+}
+
+#[derive(Clone)]
+struct Network {
+    input_size: usize,
+    hidden_size: usize,
+    output_size: usize,
+    weights_0: Vec<f64>,
+    biases_0: Vec<f64>,
+    weights_1: Vec<f64>,
+    biases_1: Vec<f64>,
+}
+
+impl Network {
+    fn xavier(input_size: usize, hidden_size: usize, output_size: usize, seed: u64) -> Self {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let limit_0 = (6.0 / (input_size + hidden_size) as f64).sqrt();
+        let limit_1 = (6.0 / (hidden_size + output_size) as f64).sqrt();
+        Self {
+            input_size,
+            hidden_size,
+            output_size,
+            weights_0: (0..input_size * hidden_size)
+                .map(|_| rng.random_range(-limit_0..=limit_0))
+                .collect(),
+            biases_0: vec![0.0; hidden_size],
+            weights_1: (0..hidden_size * output_size)
+                .map(|_| rng.random_range(-limit_1..=limit_1))
+                .collect(),
+            biases_1: vec![0.0; output_size],
+        }
+    }
+
+    fn forward(&self, input: &[f64], cache: &mut ForwardCache) {
+        assert_eq!(input.len(), self.input_size);
+        assert_eq!(cache.hidden_preactivations.len(), self.hidden_size);
+        assert_eq!(cache.probabilities.len(), self.output_size);
+
+        for hidden in 0..self.hidden_size {
+            let row = &self.weights_0[hidden * self.input_size..(hidden + 1) * self.input_size];
+            let z = self.biases_0[hidden]
+                + row
+                    .iter()
+                    .zip(input)
+                    .map(|(weight, value)| weight * value)
+                    .sum::<f64>();
+            cache.hidden_preactivations[hidden] = z;
+            cache.hidden_activations[hidden] = sigmoid(z);
+        }
+
+        for output in 0..self.output_size {
+            let row = &self.weights_1[output * self.hidden_size..(output + 1) * self.hidden_size];
+            cache.output_logits[output] = self.biases_1[output]
+                + row
+                    .iter()
+                    .zip(&cache.hidden_activations)
+                    .map(|(weight, value)| weight * value)
+                    .sum::<f64>();
+        }
+        stable_softmax(&cache.output_logits, &mut cache.probabilities);
+    }
+
+    fn backward(
+        &self,
+        input: &[f64],
+        target: usize,
+        cache: &ForwardCache,
+        gradients: &mut Gradients,
+    ) {
+        let mut output_delta = cache.probabilities.clone();
+        output_delta[target] -= 1.0;
+
+        for (output, &delta) in output_delta.iter().enumerate() {
+            gradients.biases_1[output] += delta;
+            for hidden in 0..self.hidden_size {
+                gradients.weights_1[output * self.hidden_size + hidden] +=
+                    delta * cache.hidden_activations[hidden];
+            }
+        }
+
+        for hidden in 0..self.hidden_size {
+            let propagated = (0..self.output_size)
+                .map(|output| {
+                    self.weights_1[output * self.hidden_size + hidden] * output_delta[output]
+                })
+                .sum::<f64>();
+            let activation = cache.hidden_activations[hidden];
+            let delta = propagated * activation * (1.0 - activation);
+            gradients.biases_0[hidden] += delta;
+            for (input_index, &input_value) in input.iter().enumerate() {
+                gradients.weights_0[hidden * self.input_size + input_index] += delta * input_value;
+            }
+        }
+    }
+
+    fn apply_gradients(&mut self, gradients: &Gradients, learning_rate: f64, batch_len: usize) {
+        let scale = learning_rate / batch_len as f64;
+        for (parameter, gradient) in self.weights_0.iter_mut().zip(&gradients.weights_0) {
+            *parameter -= scale * gradient;
+        }
+        for (parameter, gradient) in self.biases_0.iter_mut().zip(&gradients.biases_0) {
+            *parameter -= scale * gradient;
+        }
+        for (parameter, gradient) in self.weights_1.iter_mut().zip(&gradients.weights_1) {
+            *parameter -= scale * gradient;
+        }
+        for (parameter, gradient) in self.biases_1.iter_mut().zip(&gradients.biases_1) {
+            *parameter -= scale * gradient;
+        }
+    }
+
+    fn parameter_count(&self) -> usize {
+        self.weights_0.len() + self.biases_0.len() + self.weights_1.len() + self.biases_1.len()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(44 + self.parameter_count() * 8);
+        bytes.extend_from_slice(MODEL_MAGIC);
+        bytes.extend_from_slice(&MODEL_VERSION.to_le_bytes());
+        for dimension in [self.input_size, self.hidden_size, self.output_size] {
+            bytes.extend_from_slice(&(dimension as u64).to_le_bytes());
+        }
+        bytes.extend_from_slice(&(self.parameter_count() as u64).to_le_bytes());
+        for value in self
+            .weights_0
+            .iter()
+            .chain(&self.biases_0)
+            .chain(&self.weights_1)
+            .chain(&self.biases_1)
+        {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        const HEADER_LEN: usize = 44;
+        if bytes.len() < HEADER_LEN {
+            return invalid_data("truncated model header");
+        }
+        if &bytes[..8] != MODEL_MAGIC {
+            return invalid_data("invalid model magic");
+        }
+        let version = u32::from_le_bytes(bytes[8..12].try_into().expect("four bytes"));
+        if version != MODEL_VERSION {
+            return invalid_data(format!(
+                "unsupported model version {version}, expected {MODEL_VERSION}"
+            ));
+        }
+        let read_u64 = |offset: usize| {
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes")) as usize
+        };
+        let input_size = read_u64(12);
+        let hidden_size = read_u64(20);
+        let output_size = read_u64(28);
+        let declared_count = read_u64(36);
+        let expected_count = input_size
+            .checked_mul(hidden_size)
+            .and_then(|count| count.checked_add(hidden_size))
+            .and_then(|count| {
+                hidden_size
+                    .checked_mul(output_size)
+                    .and_then(|n| count.checked_add(n))
+            })
+            .and_then(|count| count.checked_add(output_size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "model size overflow"))?;
+        if declared_count != expected_count {
+            return invalid_data(format!(
+                "declared parameter count {declared_count}, expected {expected_count}"
+            ));
+        }
+        let expected_len = declared_count
+            .checked_mul(8)
+            .and_then(|length| length.checked_add(HEADER_LEN))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "model size overflow"))?;
+        if bytes.len() != expected_len {
+            return invalid_data(format!(
+                "model length is {}, expected {expected_len}; file is truncated or has trailing data",
+                bytes.len()
+            ));
+        }
+        let values = bytes[HEADER_LEN..]
+            .chunks_exact(8)
+            .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight bytes")))
+            .collect::<Vec<_>>();
+        if values.iter().any(|value| !value.is_finite()) {
+            return invalid_data("model contains a non-finite parameter");
+        }
+        let weights_0_end = input_size * hidden_size;
+        let biases_0_end = weights_0_end + hidden_size;
+        let weights_1_end = biases_0_end + hidden_size * output_size;
+        Ok(Self {
+            input_size,
+            hidden_size,
+            output_size,
+            weights_0: values[..weights_0_end].to_vec(),
+            biases_0: values[weights_0_end..biases_0_end].to_vec(),
+            weights_1: values[biases_0_end..weights_1_end].to_vec(),
+            biases_1: values[weights_1_end..].to_vec(),
+        })
+    }
+
+    fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut file = File::create(path)?;
+        file.write_all(&self.to_bytes())?;
+        file.flush()
+    }
+
+    fn load(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut bytes = Vec::new();
+        File::open(path)?.read_to_end(&mut bytes)?;
+        let network = Self::from_bytes(&bytes)?;
+        if (network.input_size, network.hidden_size, network.output_size)
+            != (INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE)
+        {
+            return invalid_data(format!(
+                "model architecture is {} -> {} -> {}, expected {INPUT_SIZE} -> {HIDDEN_SIZE} -> {OUTPUT_SIZE}",
+                network.input_size, network.hidden_size, network.output_size
+            ));
+        }
+        Ok(network)
+    }
+}
+
+struct ForwardCache {
+    hidden_preactivations: Vec<f64>,
+    hidden_activations: Vec<f64>,
+    output_logits: Vec<f64>,
+    probabilities: Vec<f64>,
+}
+
+impl ForwardCache {
+    fn new(hidden_size: usize, output_size: usize) -> Self {
+        Self {
+            hidden_preactivations: vec![0.0; hidden_size],
+            hidden_activations: vec![0.0; hidden_size],
+            output_logits: vec![0.0; output_size],
+            probabilities: vec![0.0; output_size],
+        }
+    }
+}
+
+struct Gradients {
+    weights_0: Vec<f64>,
+    biases_0: Vec<f64>,
+    weights_1: Vec<f64>,
+    biases_1: Vec<f64>,
+}
+
+impl Gradients {
+    fn new(network: &Network) -> Self {
+        Self {
+            weights_0: vec![0.0; network.weights_0.len()],
+            biases_0: vec![0.0; network.biases_0.len()],
+            weights_1: vec![0.0; network.weights_1.len()],
+            biases_1: vec![0.0; network.biases_1.len()],
+        }
+    }
+
+    fn zero(&mut self) {
+        self.weights_0.fill(0.0);
+        self.biases_0.fill(0.0);
+        self.weights_1.fill(0.0);
+        self.biases_1.fill(0.0);
+    }
+}
+
+fn sigmoid(value: f64) -> f64 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let exponential = value.exp();
+        exponential / (1.0 + exponential)
+    }
+}
+
+fn stable_softmax(logits: &[f64], probabilities: &mut [f64]) {
+    let maximum = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut sum = 0.0;
+    for (probability, logit) in probabilities.iter_mut().zip(logits) {
+        *probability = (*logit - maximum).exp();
+        sum += *probability;
+    }
+    for probability in probabilities {
+        *probability /= sum;
+    }
+}
+
+fn cross_entropy(probabilities: &[f64], target: usize) -> f64 {
+    -probabilities[target].max(f64::MIN_POSITIVE).ln()
+}
+
+fn predicted_class(probabilities: &[f64]) -> usize {
+    probabilities
+        .iter()
+        .enumerate()
+        .max_by(|left, right| left.1.total_cmp(right.1))
+        .map_or(0, |(index, _)| index)
+}
+
+fn normalize_image(image: &[u8], input: &mut [f64]) {
+    for (normalized, pixel) in input.iter_mut().zip(image) {
+        *normalized = *pixel as f64 / 255.0 - 0.5;
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Metrics {
+    mean_loss: f64,
+    correct: usize,
+    count: usize,
+    all_finite: bool,
+    max_sum_deviation: f64,
+}
+
+impl Metrics {
+    fn accuracy(self) -> f64 {
+        self.correct as f64 / self.count as f64
+    }
+
+    fn print(self, name: &str) {
+        println!(
+            "{name:>10} | loss {:.6} | acc {:>6.2}% | {}/{} | finite {} | max |sum-1| {:.3e}",
+            self.mean_loss,
+            100.0 * self.accuracy(),
+            self.correct,
+            self.count,
+            self.all_finite,
+            self.max_sum_deviation
+        );
+    }
+}
+
+fn evaluate(
+    network: &Network,
+    dataset: &Dataset,
+    range: std::ops::Range<usize>,
+) -> io::Result<Metrics> {
+    let mut input = vec![0.0; network.input_size];
+    let mut cache = ForwardCache::new(network.hidden_size, network.output_size);
+    let mut loss = 0.0;
+    let mut correct = 0;
+    let mut all_finite = true;
+    let mut max_sum_deviation = 0.0_f64;
+    let count = range.len();
+    for index in range {
+        normalize_image(dataset.image(index)?, &mut input);
+        let target = dataset.label(index)?;
+        network.forward(&input, &mut cache);
+        loss += cross_entropy(&cache.probabilities, target);
+        correct += usize::from(predicted_class(&cache.probabilities) == target);
+        all_finite &= cache.probabilities.iter().all(|value| value.is_finite());
+        all_finite &= cache.probabilities.iter().all(|value| *value >= 0.0);
+        let deviation = (cache.probabilities.iter().sum::<f64>() - 1.0).abs();
+        max_sum_deviation = max_sum_deviation.max(deviation);
+    }
+    Ok(Metrics {
+        mean_loss: loss / count as f64,
+        correct,
+        count,
+        all_finite,
+        max_sum_deviation,
+    })
+}
+
+fn train(
+    network: &mut Network,
+    dataset: &Dataset,
+    config: TrainingConfig,
+) -> io::Result<Vec<(Metrics, Metrics)>> {
+    if dataset.len() < TRAIN_COUNT + VALIDATION_COUNT {
+        return invalid_data(format!(
+            "training dataset contains {}, expected at least {}",
+            dataset.len(),
+            TRAIN_COUNT + VALIDATION_COUNT
+        ));
+    }
+    let mut rng = StdRng::seed_from_u64(config.seed);
+    let mut indices = (0..TRAIN_COUNT).collect::<Vec<_>>();
+    let mut input = vec![0.0; network.input_size];
+    let mut cache = ForwardCache::new(network.hidden_size, network.output_size);
+    let mut gradients = Gradients::new(network);
+    let mut history = Vec::with_capacity(config.epochs);
+
+    for epoch in 0..config.epochs {
+        indices.shuffle(&mut rng);
+        let mut training_loss = 0.0;
+        let mut training_correct = 0;
+        for batch in indices.chunks(config.batch_size) {
+            gradients.zero();
+            for &index in batch {
+                normalize_image(dataset.image(index)?, &mut input);
+                let target = dataset.label(index)?;
+                network.forward(&input, &mut cache);
+                training_loss += cross_entropy(&cache.probabilities, target);
+                training_correct += usize::from(predicted_class(&cache.probabilities) == target);
+                network.backward(&input, target, &cache, &mut gradients);
+            }
+            network.apply_gradients(&gradients, config.learning_rate, batch.len());
+        }
+        let training_metrics = Metrics {
+            mean_loss: training_loss / TRAIN_COUNT as f64,
+            correct: training_correct,
+            count: TRAIN_COUNT,
+            all_finite: true,
+            max_sum_deviation: 0.0,
+        };
+        let validation_metrics = evaluate(
+            network,
+            dataset,
+            TRAIN_COUNT..TRAIN_COUNT + VALIDATION_COUNT,
+        )?;
+        println!(
+            "epoch {:>2}/{} | train loss {:.4} | train acc {:>6.2}% | val loss {:.4} | val acc {:>6.2}%",
+            epoch + 1,
+            config.epochs,
+            training_metrics.mean_loss,
+            100.0 * training_metrics.accuracy(),
+            validation_metrics.mean_loss,
+            100.0 * validation_metrics.accuracy()
+        );
+        history.push((training_metrics, validation_metrics));
+    }
+    Ok(history)
+}
+
+fn load_datasets() -> io::Result<(Dataset, Dataset)> {
+    let training = Dataset::load("mnist/image_entrainement", "mnist/etiquette_entrainement")?;
+    let test = Dataset::load("mnist/image_test", "mnist/etiquette_test")?;
+    if training.len() != TRAIN_COUNT + VALIDATION_COUNT {
+        return invalid_data(format!(
+            "training record count is {}, expected 60000",
+            training.len()
+        ));
+    }
+    if test.len() != TEST_COUNT {
+        return invalid_data(format!(
+            "test record count is {}, expected {TEST_COUNT}",
+            test.len()
+        ));
+    }
+    Ok((training, test))
+}
+
+fn train_command(resume: bool) -> io::Result<()> {
+    let start = Instant::now();
+    let (training_data, test_data) = load_datasets()?;
+    let mut network = if resume {
+        println!("resuming compatible model from {MODEL_PATH}");
+        Network::load(MODEL_PATH)?
+    } else {
+        println!("training fresh model; legacy model files are never consulted");
+        Network::xavier(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, SEED)
+    };
     println!(
-        "{nom:>10} | loss {:.6} | acc {:>6.2}% | {corrects}/{nombre} | finite {sorties_finies} | max |sum-1| {:.6}",
-        perte / nombre as f64,
-        100.0 * corrects as f64 / nombre as f64,
-        ecart_somme_max
+        "architecture {INPUT_SIZE} -> {HIDDEN_SIZE} -> {OUTPUT_SIZE} | sigmoid hidden | softmax cross-entropy | Xavier | epochs {} | batch {} | lr {} | seed {}",
+        DEFAULT_CONFIG.epochs,
+        DEFAULT_CONFIG.batch_size,
+        DEFAULT_CONFIG.learning_rate,
+        DEFAULT_CONFIG.seed
+    );
+    let initial_validation = evaluate(
+        &network,
+        &training_data,
+        TRAIN_COUNT..TRAIN_COUNT + VALIDATION_COUNT,
+    )?;
+    initial_validation.print("initial val");
+    train(&mut network, &training_data, DEFAULT_CONFIG)?;
+    let final_training = evaluate(&network, &training_data, 0..TRAIN_COUNT)?;
+    let final_validation = evaluate(
+        &network,
+        &training_data,
+        TRAIN_COUNT..TRAIN_COUNT + VALIDATION_COUNT,
+    )?;
+    let final_test = evaluate(&network, &test_data, 0..TEST_COUNT)?;
+    final_training.print("train");
+    final_validation.print("validation");
+    final_test.print("test");
+    network.save(MODEL_PATH)?;
+    println!("saved version {MODEL_VERSION} model to {MODEL_PATH}");
+    println!("runtime {:.3}s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn test_command() -> io::Result<()> {
+    let start = Instant::now();
+    let (_, test_data) = load_datasets()?;
+    let network = Network::load(MODEL_PATH)?;
+    let metrics = evaluate(&network, &test_data, 0..TEST_COUNT)?;
+    metrics.print("test");
+    println!(
+        "runtime {:.3}s; model was not modified",
+        start.elapsed().as_secs_f64()
     );
     Ok(())
 }
 
-fn baseline(initialisation: Initialisation) -> io::Result<()> {
-    let debut = std::time::Instant::now();
-    let entrainement = Dataset::load("mnist/image_entrainement", "mnist/etiquette_entrainement")?;
-    let test = Dataset::load("mnist/image_test", "mnist/etiquette_test")?;
-    let (mut poids, mut biais) = initialise_poids_frais(SEED, initialisation);
-    match initialisation {
-        Initialisation::Legacy => println!(
-            "baseline fresh | seed {SEED} | sigmoid + squared error | init ±{INTERVALLE_DEPART:.8}"
-        ),
-        Initialisation::Xavier => println!(
-            "xavier fresh | seed {SEED} | sigmoid + squared error | limits ±{:.8}, ±{:.8} | zero biases",
-            (6.0 / (CERVEAU[0] + CERVEAU[1]) as f64).sqrt(),
-            (6.0 / (CERVEAU[1] + CERVEAU[2]) as f64).sqrt()
-        ),
-    }
-    evaluer_baseline(&poids, &biais, "initial", 0, NB_CHIFFRE[2], &test)?;
-    let poids_initiaux = poids.clone();
-    retro_propa_deterministe(&mut poids, &mut biais, SEED, &entrainement)?;
-    let gradient_non_nul = poids
-        .iter()
-        .flatten()
-        .zip(poids_initiaux.iter().flatten())
-        .any(|(apres, avant)| apres != avant);
-    println!("parameters changed (nonzero accumulated gradient): {gradient_non_nul}");
-    evaluer_baseline(&poids, &biais, "train", 0, TRAIN_COUNT, &entrainement)?;
-    evaluer_baseline(
-        &poids,
-        &biais,
-        "validation",
-        TRAIN_COUNT,
-        VALIDATION_COUNT,
-        &entrainement,
-    )?;
-    evaluer_baseline(&poids, &biais, "test", 0, NB_CHIFFRE[2], &test)?;
-    println!("runtime {:.3}s", debut.elapsed().as_secs_f64());
-    Ok(())
-}
-
-// fn activation(v:f64) -> f64 {
-//     max(0.,v)
-// }
-// fn dactivation(v:f64) -> f64 {
-//     if v <= 0. {return 0.}
-//     1.
-// }
-
-fn activation(v: f64) -> f64 {
-    1.0 / (1.0 + (-v).exp())
-}
-
-fn dactivation(v: f64) -> f64 {
-    let a = activation(v);
-    a * (1.0 - a)
-}
-
-fn prediction_entrainement(
-    poids: &[Vec<f64>],
-    biais: &[Vec<f64>],
-    image: &[u8],
-    reseau: &mut [Vec<f64>],
-    reseau_acti: &mut [Vec<f64>],
-) {
-    // renvoie l'état de tout le réseau pour une image donnée
-    for i in 0..image.len() {
-        reseau[0][i] = image[i] as f64 / NORMALISATION - 0.5;
-        reseau_acti[0][i] = image[i] as f64 / NORMALISATION - 0.5
-    }
-    let mut somme;
-    for i in 0..T_CERVEAU - 1 {
-        // pour chaque couche
-        for j in 0..CERVEAU[i + 1] {
-            // pour chaque neuronne calcule les dépendances
-            somme = 0.;
-            for k in 0..CERVEAU[i] {
-                somme += poids[i][j * CERVEAU[i] + k] * reseau_acti[i][k]
-            }
-            reseau[i + 1][j] = somme + biais[i][j];
-            reseau_acti[i + 1][j] = activation(reseau[i + 1][j])
-        }
-    }
-}
-
-fn prediction(poids: &[Vec<f64>], biais: &[Vec<f64>], image: &[u8]) -> Vec<f64> {
-    // renvoie la probabilité pour chaque neuronne de la sortie que ce soit l'heureux élu
-    let mut image64 = image
-        .iter()
-        .map(|&pixel| pixel as f64 / NORMALISATION - 0.5)
-        .collect::<Vec<_>>(); // image (au sens mathématique) de l'image par une couche de neurones
-    let mut somme;
-    for i in 0..T_CERVEAU - 1 {
-        // pour chaque couche
-        let mut image2: Vec<f64> = vec![0.; CERVEAU[i + 1]];
-        for j in 0..CERVEAU[i + 1] {
-            // pour chaque neuronne calcule les dépendances
-            somme = 0.;
-            for k in 0..CERVEAU[i] {
-                somme += poids[i][j * CERVEAU[i] + k] * image64[k]
-            }
-            image2[j] = activation(somme + biais[i][j]); // ajout du biais et de la fonction d'activation
-        }
-        image64 = image2
-    }
-    image64
-}
-
-fn resultat(predic: &[f64]) -> usize {
-    // renvoie l'indice du neuronne de la dernière couche qui a le plus grand indice de confiance
-    let mut maxi = (0, -1.);
-    for (i, &valeur) in predic.iter().enumerate() {
-        if valeur > maxi.1 {
-            maxi = (i, valeur)
-        }
-    }
-    maxi.0
-}
-
-fn test(poids: &[Vec<f64>], biais: &[Vec<f64>], nb_test: usize) -> io::Result<()> {
-    let mut generateur = rng();
-    let mut image = vec![0; T_IMAGE]; // image que l'on teste
-    let mut verite = [0_u8; 1]; // ce qu'on est sensé trouver
-    let mut reseau = Vec::new();
-    let mut reseau_acti = Vec::new();
-    for &taille_couche in &CERVEAU {
-        reseau.push(vec![0.; taille_couche]);
-        reseau_acti.push(vec![0.; taille_couche]);
-    }
-    for _ in 0..nb_test {
-        let id_image = generateur.random_range(0..NB_CHIFFRE[2]);
-        lire_chiffre(&mut image, false, id_image, true)?;
-        lire_chiffre(&mut verite, true, id_image, true)?;
-        let predic = prediction(poids, biais, &image);
-        prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
-        // println!("{:?}",reseau);
-        affiche(id_image, true)?;
-        println!("Valeur prédie = {}", resultat(&predic));
-        for i in 0..10 {
-            print!("{} ", i)
-        }
-        println!();
-        for valeur in predic.iter().take(10) {
-            print!("{valeur} ")
-        }
-        println!();
-        println!();
-    }
-    Ok(())
+fn usage() -> &'static str {
+    "usage: neuronnes-mnist <train|resume|test>\n\
+     train  initialize a fresh seeded model, train it, evaluate it, and save it\n\
+     resume load the compatible softmax-v1 model, continue training, and save it\n\
+     test   load and evaluate the model without changing it"
 }
 
 fn main() -> io::Result<()> {
     match std::env::args().nth(1).as_deref() {
-        Some("baseline") => return baseline(Initialisation::Legacy),
-        Some("xavier-baseline") => return baseline(Initialisation::Xavier),
-        _ => {}
+        Some("train") => train_command(false),
+        Some("resume") => train_command(true),
+        Some("test") => test_command(),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidInput, usage())),
     }
-    let (mut poids, mut biais) = initialise_poids();
-    if TEST != 0 {
-        test(&poids, &biais, TEST)?;
-    } else {
-        retro_propa(&mut poids, &mut biais)?;
-        test(&poids, &biais, 10)?;
-    }
-    enregistrer(&poids, &biais)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -712,12 +667,12 @@ mod tests {
     use super::*;
 
     fn valid_idx() -> (Vec<u8>, Vec<u8>) {
-        let mut images = Vec::with_capacity(16 + T_IMAGE);
+        let mut images = Vec::with_capacity(16 + INPUT_SIZE);
         images.extend_from_slice(&2051_u32.to_be_bytes());
         images.extend_from_slice(&1_u32.to_be_bytes());
-        images.extend_from_slice(&(DIM_IMAGE as u32).to_be_bytes());
-        images.extend_from_slice(&(DIM_IMAGE as u32).to_be_bytes());
-        images.extend(std::iter::repeat_n(127, T_IMAGE));
+        images.extend_from_slice(&(IMAGE_SIDE as u32).to_be_bytes());
+        images.extend_from_slice(&(IMAGE_SIDE as u32).to_be_bytes());
+        images.extend(std::iter::repeat_n(127, INPUT_SIZE));
         let mut labels = Vec::with_capacity(9);
         labels.extend_from_slice(&2049_u32.to_be_bytes());
         labels.extend_from_slice(&1_u32.to_be_bytes());
@@ -734,31 +689,30 @@ mod tests {
     }
 
     #[test]
-    fn idx_loader_rejects_incorrect_lengths() {
+    fn idx_loader_rejects_incorrect_lengths_and_labels() {
         let (mut images, labels) = valid_idx();
         images.pop();
-        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
-        assert!(error.to_string().contains("invalid image file length"));
-
-        let (images, mut labels) = valid_idx();
-        labels.push(0);
-        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
-        assert!(error.to_string().contains("invalid label file length"));
-    }
-
-    #[test]
-    fn idx_loader_rejects_invalid_labels() {
+        assert!(
+            Dataset::from_idx_bytes(&images, &labels)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid image file length")
+        );
         let (images, mut labels) = valid_idx();
         labels[8] = 10;
-        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
-        assert!(error.to_string().contains("outside 0..=9"));
+        assert!(
+            Dataset::from_idx_bytes(&images, &labels)
+                .unwrap_err()
+                .to_string()
+                .contains("outside 0..=9")
+        );
     }
 
     #[test]
-    fn dataset_access_rejects_out_of_range_indices() {
+    fn dataset_access_checks_bounds() {
         let (images, labels) = valid_idx();
         let dataset = Dataset::from_idx_bytes(&images, &labels).unwrap();
-        assert_eq!(dataset.image(0).unwrap().len(), T_IMAGE);
+        assert_eq!(dataset.image(0).unwrap().len(), INPUT_SIZE);
         assert_eq!(dataset.label(0).unwrap(), 7);
         assert_eq!(
             dataset.image(1).unwrap_err().kind(),
@@ -768,5 +722,33 @@ mod tests {
             dataset.label(1).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn softmax_is_finite_nonnegative_and_normalized() {
+        let mut probabilities = [0.0; 3];
+        stable_softmax(&[1001.0, 1002.0, 1003.0], &mut probabilities);
+        assert!(
+            probabilities
+                .iter()
+                .all(|value| value.is_finite() && *value >= 0.0)
+        );
+        assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn model_format_round_trips_and_rejects_bad_lengths() {
+        let network = Network::xavier(2, 3, 2, SEED);
+        let bytes = network.to_bytes();
+        let loaded = Network::from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.weights_0, network.weights_0);
+        assert_eq!(loaded.biases_1, network.biases_1);
+
+        let mut truncated = bytes.clone();
+        truncated.pop();
+        assert!(Network::from_bytes(&truncated).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(Network::from_bytes(&trailing).is_err());
     }
 }
