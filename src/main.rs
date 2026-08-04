@@ -1,5 +1,6 @@
-use rand::Rng;
 use rand::rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -29,6 +30,10 @@ const NORMALISATION: f64 = 255.;
 const INTERVALLE_DEPART: f64 = 5. / T_IMAGE as f64;
 
 const COEF_APPRENTISSAGE: f64 = 0.01;
+
+const SEED: u64 = 42;
+const TRAIN_COUNT: usize = 55_000;
+const VALIDATION_COUNT: usize = 5_000;
 
 fn lire_chiffre(sortie: &mut [u8], etiquette: bool, n: usize, test: bool) -> io::Result<()> {
     let (chemin, decalage, taille_element, nombre_elements) = match (test, etiquette) {
@@ -177,6 +182,25 @@ fn initialise_poids() -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
     (poids, biais)
 }
 
+fn initialise_poids_frais(seed: u64) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
+    let mut generateur = StdRng::seed_from_u64(seed);
+    let poids = (0..T_CERVEAU - 1)
+        .map(|i| {
+            (0..CERVEAU[i] * CERVEAU[i + 1])
+                .map(|_| generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
+                .collect()
+        })
+        .collect();
+    let biais = (0..T_CERVEAU - 1)
+        .map(|i| {
+            (0..CERVEAU[i + 1])
+                .map(|_| generateur.random_range(-INTERVALLE_DEPART..=INTERVALLE_DEPART))
+                .collect()
+        })
+        .collect();
+    (poids, biais)
+}
+
 fn retro_propa(poids: &mut [Vec<f64>], biais: &mut [Vec<f64>]) -> io::Result<()> {
     let mut dpoids = Vec::new(); // futur gradient pour les poids
     let mut dbiais = Vec::new(); // futur gradient pour les biais
@@ -264,6 +288,138 @@ fn retro_propa(poids: &mut [Vec<f64>], biais: &mut [Vec<f64>]) -> io::Result<()>
     }
     println!("Apprentissage = 100 %");
     println!();
+    Ok(())
+}
+
+fn retro_propa_deterministe(
+    poids: &mut [Vec<f64>],
+    biais: &mut [Vec<f64>],
+    seed: u64,
+) -> io::Result<()> {
+    let mut dpoids = CERVEAU
+        .windows(2)
+        .map(|couche| vec![0.0; couche[0] * couche[1]])
+        .collect::<Vec<_>>();
+    let mut dbiais = CERVEAU[1..]
+        .iter()
+        .map(|&taille| vec![0.0; taille])
+        .collect::<Vec<_>>();
+    let mut reseau = CERVEAU
+        .iter()
+        .map(|&taille| vec![0.0; taille])
+        .collect::<Vec<_>>();
+    let mut reseau_acti = reseau.clone();
+    let mut dneuronne = reseau.clone();
+    let mut image = vec![0_u8; T_IMAGE];
+    let mut verite = [0_u8; 1];
+    let mut generateur = StdRng::seed_from_u64(seed);
+
+    for _ in 0..NB_PANIER {
+        for _ in 0..T_PANIER {
+            let id_image = generateur.random_range(0..TRAIN_COUNT);
+            lire_chiffre(&mut image, false, id_image, false)?;
+            lire_chiffre(&mut verite, true, id_image, false)?;
+            prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
+            let cible = verite[0] as usize;
+            for (i, delta) in dneuronne[T_CERVEAU - 1].iter_mut().enumerate() {
+                *delta = reseau_acti[T_CERVEAU - 1][i] - usize::from(i == cible) as f64;
+            }
+            for i in 0..T_CERVEAU - 2 {
+                let couche = T_CERVEAU - 2 - i;
+                for j in 0..CERVEAU[couche] {
+                    dneuronne[couche][j] = (0..CERVEAU[couche + 1])
+                        .map(|k| {
+                            poids[couche][k * CERVEAU[couche] + j]
+                                * dactivation(reseau[couche + 1][k])
+                                * dneuronne[couche + 1][k]
+                        })
+                        .sum();
+                }
+            }
+            for i in 0..T_CERVEAU - 1 {
+                for j in 0..CERVEAU[i + 1] {
+                    let delta = dactivation(reseau[i + 1][j]) * dneuronne[i + 1][j];
+                    dbiais[i][j] += delta;
+                    for k in 0..CERVEAU[i] {
+                        dpoids[i][j * CERVEAU[i] + k] += reseau_acti[i][k] * delta;
+                    }
+                }
+            }
+        }
+        for (parametres, gradient) in poids.iter_mut().zip(&mut dpoids) {
+            for (parametre, derivee) in parametres.iter_mut().zip(gradient.iter_mut()) {
+                *parametre -= COEF_APPRENTISSAGE * *derivee / T_PANIER as f64;
+                *derivee = 0.0;
+            }
+        }
+        for (parametres, gradient) in biais.iter_mut().zip(&mut dbiais) {
+            for (parametre, derivee) in parametres.iter_mut().zip(gradient.iter_mut()) {
+                *parametre -= COEF_APPRENTISSAGE * *derivee / T_PANIER as f64;
+                *derivee = 0.0;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn evaluer_baseline(
+    poids: &[Vec<f64>],
+    biais: &[Vec<f64>],
+    nom: &str,
+    debut: usize,
+    nombre: usize,
+    test: bool,
+) -> io::Result<()> {
+    let mut image = vec![0_u8; T_IMAGE];
+    let mut etiquette = [0_u8; 1];
+    let mut perte = 0.0;
+    let mut corrects = 0_usize;
+    let mut sorties_finies = true;
+    let mut ecart_somme_max = 0.0_f64;
+    for index in debut..debut + nombre {
+        lire_chiffre(&mut image, false, index, test)?;
+        lire_chiffre(&mut etiquette, true, index, test)?;
+        let sortie = prediction(poids, biais, &image);
+        sorties_finies &= sortie.iter().all(|valeur| valeur.is_finite());
+        ecart_somme_max = ecart_somme_max.max((sortie.iter().sum::<f64>() - 1.0).abs());
+        corrects += usize::from(resultat(&sortie) == etiquette[0] as usize);
+        perte += sortie
+            .iter()
+            .enumerate()
+            .map(|(classe, &valeur)| {
+                let cible = usize::from(classe == etiquette[0] as usize) as f64;
+                0.5 * (valeur - cible).powi(2)
+            })
+            .sum::<f64>();
+    }
+    println!(
+        "{nom:>10} | loss {:.6} | acc {:>6.2}% | {corrects}/{nombre} | finite {sorties_finies} | max |sum-1| {:.6}",
+        perte / nombre as f64,
+        100.0 * corrects as f64 / nombre as f64,
+        ecart_somme_max
+    );
+    Ok(())
+}
+
+fn baseline() -> io::Result<()> {
+    let debut = std::time::Instant::now();
+    let (mut poids, mut biais) = initialise_poids_frais(SEED);
+    println!(
+        "baseline fresh | seed {SEED} | sigmoid + squared error | init ±{INTERVALLE_DEPART:.8}"
+    );
+    evaluer_baseline(&poids, &biais, "initial", 0, NB_CHIFFRE[2], true)?;
+    retro_propa_deterministe(&mut poids, &mut biais, SEED)?;
+    evaluer_baseline(&poids, &biais, "train", 0, TRAIN_COUNT, false)?;
+    evaluer_baseline(
+        &poids,
+        &biais,
+        "validation",
+        TRAIN_COUNT,
+        VALIDATION_COUNT,
+        false,
+    )?;
+    evaluer_baseline(&poids, &biais, "test", 0, NB_CHIFFRE[2], true)?;
+    println!("runtime {:.3}s", debut.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -378,6 +534,9 @@ fn test(poids: &[Vec<f64>], biais: &[Vec<f64>], nb_test: usize) -> io::Result<()
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("baseline") {
+        return baseline();
+    }
     let (mut poids, mut biais) = initialise_poids();
     if TEST != 0 {
         test(&poids, &biais, TEST)?;
