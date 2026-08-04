@@ -646,11 +646,75 @@ fn test_command() -> io::Result<()> {
     Ok(())
 }
 
+fn overfit_command() -> io::Result<()> {
+    const MAX_EPOCHS: usize = 2_000;
+    const LEARNING_RATE: f64 = 0.5;
+    let start = Instant::now();
+    let (dataset, _) = load_datasets()?;
+    let mut indices = vec![usize::MAX; OUTPUT_SIZE];
+    for (index, label) in dataset.labels.iter().copied().enumerate() {
+        let class = label as usize;
+        if indices[class] == usize::MAX {
+            indices[class] = index;
+        }
+        if indices.iter().all(|value| *value != usize::MAX) {
+            break;
+        }
+    }
+    let mut network = Network::xavier(INPUT_SIZE, HIDDEN_SIZE, OUTPUT_SIZE, SEED);
+    let mut gradients = Gradients::new(&network);
+    let mut cache = ForwardCache::new(HIDDEN_SIZE, OUTPUT_SIZE);
+    let mut input = vec![0.0; INPUT_SIZE];
+    let mut reached_epoch = None;
+    let mut final_loss = f64::INFINITY;
+
+    for epoch in 1..=MAX_EPOCHS {
+        gradients.zero();
+        for &index in &indices {
+            normalize_image(dataset.image(index)?, &mut input);
+            let target = dataset.label(index)?;
+            network.forward(&input, &mut cache);
+            network.backward(&input, target, &cache, &mut gradients);
+        }
+        network.apply_gradients(&gradients, LEARNING_RATE, indices.len());
+
+        let mut correct = 0;
+        let mut loss = 0.0;
+        for &index in &indices {
+            normalize_image(dataset.image(index)?, &mut input);
+            let target = dataset.label(index)?;
+            network.forward(&input, &mut cache);
+            loss += cross_entropy(&cache.probabilities, target);
+            correct += usize::from(predicted_class(&cache.probabilities) == target);
+        }
+        final_loss = loss / indices.len() as f64;
+        if correct == indices.len() && final_loss < 0.05 {
+            reached_epoch = Some(epoch);
+            break;
+        }
+    }
+    let epoch = reached_epoch.ok_or_else(|| {
+        io::Error::other(format!(
+            "failed to overfit {} MNIST examples to 100% accuracy and loss < 0.05 in {MAX_EPOCHS} epochs",
+            indices.len()
+        ))
+    })?;
+    println!(
+        "tiny MNIST overfit | {}/{} correct (100.00%) | loss {:.6} | epoch {epoch}/{MAX_EPOCHS} | lr {LEARNING_RATE} | runtime {:.3}s",
+        indices.len(),
+        indices.len(),
+        final_loss,
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn usage() -> &'static str {
-    "usage: neuronnes-mnist <train|resume|test>\n\
+    "usage: neuronnes-mnist <train|resume|test|overfit>\n\
      train  initialize a fresh seeded model, train it, evaluate it, and save it\n\
      resume load the compatible softmax-v1 model, continue training, and save it\n\
-     test   load and evaluate the model without changing it"
+     test   load and evaluate the model without changing it\n\
+     overfit run the ten-image MNIST correctness smoke test without saving"
 }
 
 fn main() -> io::Result<()> {
@@ -658,6 +722,7 @@ fn main() -> io::Result<()> {
         Some("train") => train_command(false),
         Some("resume") => train_command(true),
         Some("test") => test_command(),
+        Some("overfit") => overfit_command(),
         _ => Err(io::Error::new(io::ErrorKind::InvalidInput, usage())),
     }
 }
@@ -678,6 +743,42 @@ mod tests {
         labels.extend_from_slice(&1_u32.to_be_bytes());
         labels.push(7);
         (images, labels)
+    }
+
+    fn loss_for(network: &Network, input: &[f64], target: usize) -> f64 {
+        let mut cache = ForwardCache::new(network.hidden_size, network.output_size);
+        network.forward(input, &mut cache);
+        cross_entropy(&cache.probabilities, target)
+    }
+
+    fn assert_gradient<G, P>(
+        network: &Network,
+        input: &[f64],
+        target: usize,
+        analytical: f64,
+        get: G,
+        perturb: P,
+    ) where
+        G: Fn(&Network) -> f64,
+        P: Fn(&mut Network, f64),
+    {
+        const EPSILON: f64 = 1e-5;
+        let mut plus = network.clone();
+        perturb(&mut plus, EPSILON);
+        let mut minus = network.clone();
+        perturb(&mut minus, -EPSILON);
+        let numerical =
+            (loss_for(&plus, input, target) - loss_for(&minus, input, target)) / (2.0 * EPSILON);
+        let relative_error =
+            (analytical - numerical).abs() / (analytical.abs() + numerical.abs()).max(1e-12);
+        println!(
+            "gradient analytical={analytical:.12e} numerical={numerical:.12e} relative_error={relative_error:.12e}"
+        );
+        assert!(
+            relative_error < 1e-5,
+            "gradient mismatch: analytical={analytical:.12e}, numerical={numerical:.12e}, relative_error={relative_error:.12e}, parameter={:.12e}",
+            get(network)
+        );
     }
 
     #[test]
@@ -734,6 +835,72 @@ mod tests {
                 .all(|value| value.is_finite() && *value >= 0.0)
         );
         assert!((probabilities.iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn analytical_gradients_match_central_differences_and_descent_sign() {
+        let network = Network::xavier(2, 3, 2, SEED);
+        let input = [0.25, -0.4];
+        let target = 1;
+        let mut cache = ForwardCache::new(3, 2);
+        let mut gradients = Gradients::new(&network);
+        network.forward(&input, &mut cache);
+        network.backward(&input, target, &cache, &mut gradients);
+
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.weights_0[0],
+            |n| n.weights_0[0],
+            |n, delta| n.weights_0[0] += delta,
+        );
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.weights_0[5],
+            |n| n.weights_0[5],
+            |n, delta| n.weights_0[5] += delta,
+        );
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.biases_0[1],
+            |n| n.biases_0[1],
+            |n, delta| n.biases_0[1] += delta,
+        );
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.weights_1[0],
+            |n| n.weights_1[0],
+            |n, delta| n.weights_1[0] += delta,
+        );
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.weights_1[5],
+            |n| n.weights_1[5],
+            |n, delta| n.weights_1[5] += delta,
+        );
+        assert_gradient(
+            &network,
+            &input,
+            target,
+            gradients.biases_1[1],
+            |n| n.biases_1[1],
+            |n, delta| n.biases_1[1] += delta,
+        );
+
+        let before = loss_for(&network, &input, target);
+        let mut updated = network;
+        updated.apply_gradients(&gradients, 0.01, 1);
+        let after = loss_for(&updated, &input, target);
+        assert!(after < before, "negative-gradient update must lower loss");
     }
 
     #[test]
