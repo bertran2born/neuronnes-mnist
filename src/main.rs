@@ -35,6 +35,133 @@ const SEED: u64 = 42;
 const TRAIN_COUNT: usize = 55_000;
 const VALIDATION_COUNT: usize = 5_000;
 
+#[derive(Debug)]
+struct Dataset {
+    images: Vec<u8>,
+    labels: Vec<u8>,
+}
+
+impl Dataset {
+    fn load(image_path: &str, label_path: &str) -> io::Result<Self> {
+        let image_bytes = fs::read(image_path)?;
+        let label_bytes = fs::read(label_path)?;
+        Self::from_idx_bytes(&image_bytes, &label_bytes)
+    }
+
+    fn from_idx_bytes(image_bytes: &[u8], label_bytes: &[u8]) -> io::Result<Self> {
+        fn u32_header(bytes: &[u8], offset: usize, description: &str) -> io::Result<u32> {
+            let field = bytes.get(offset..offset + 4).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("truncated IDX {description} header"),
+                )
+            })?;
+            Ok(u32::from_be_bytes(
+                field.try_into().expect("four-byte field"),
+            ))
+        }
+
+        let image_magic = u32_header(image_bytes, 0, "image")?;
+        let image_count = u32_header(image_bytes, 4, "image")? as usize;
+        let rows = u32_header(image_bytes, 8, "image")? as usize;
+        let columns = u32_header(image_bytes, 12, "image")? as usize;
+        let label_magic = u32_header(label_bytes, 0, "label")?;
+        let label_count = u32_header(label_bytes, 4, "label")? as usize;
+        if image_magic != 2051 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid image magic {image_magic}, expected 2051"),
+            ));
+        }
+        if label_magic != 2049 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid label magic {label_magic}, expected 2049"),
+            ));
+        }
+        if image_count != label_count {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("image count {image_count} differs from label count {label_count}"),
+            ));
+        }
+        if (rows, columns) != (DIM_IMAGE, DIM_IMAGE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid image dimensions {rows}x{columns}, expected 28x28"),
+            ));
+        }
+        let image_data_len = image_count.checked_mul(T_IMAGE).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "IDX image length overflow")
+        })?;
+        let expected_image_len = 16_usize.checked_add(image_data_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "IDX image length overflow")
+        })?;
+        let expected_label_len = 8_usize.checked_add(label_count).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "IDX label length overflow")
+        })?;
+        if image_bytes.len() != expected_image_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid image file length {}, expected {expected_image_len}",
+                    image_bytes.len()
+                ),
+            ));
+        }
+        if label_bytes.len() != expected_label_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid label file length {}, expected {expected_label_len}",
+                    label_bytes.len()
+                ),
+            ));
+        }
+        let labels = label_bytes[8..].to_vec();
+        if let Some((index, &label)) = labels.iter().enumerate().find(|(_, label)| **label > 9) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("label {label} at index {index} is outside 0..=9"),
+            ));
+        }
+        Ok(Self {
+            images: image_bytes[16..].to_vec(),
+            labels,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.labels.len()
+    }
+
+    fn image(&self, index: usize) -> io::Result<&[u8]> {
+        if index >= self.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "image index {index} outside dataset of length {}",
+                    self.len()
+                ),
+            ));
+        }
+        let start = index * T_IMAGE;
+        Ok(&self.images[start..start + T_IMAGE])
+    }
+
+    fn label(&self, index: usize) -> io::Result<u8> {
+        self.labels.get(index).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "label index {index} outside dataset of length {}",
+                    self.len()
+                ),
+            )
+        })
+    }
+}
+
 fn lire_chiffre(sortie: &mut [u8], etiquette: bool, n: usize, test: bool) -> io::Result<()> {
     let (chemin, decalage, taille_element, nombre_elements) = match (test, etiquette) {
         (false, false) => (
@@ -295,6 +422,7 @@ fn retro_propa_deterministe(
     poids: &mut [Vec<f64>],
     biais: &mut [Vec<f64>],
     seed: u64,
+    donnees: &Dataset,
 ) -> io::Result<()> {
     let mut dpoids = CERVEAU
         .windows(2)
@@ -310,17 +438,14 @@ fn retro_propa_deterministe(
         .collect::<Vec<_>>();
     let mut reseau_acti = reseau.clone();
     let mut dneuronne = reseau.clone();
-    let mut image = vec![0_u8; T_IMAGE];
-    let mut verite = [0_u8; 1];
     let mut generateur = StdRng::seed_from_u64(seed);
 
     for _ in 0..NB_PANIER {
         for _ in 0..T_PANIER {
             let id_image = generateur.random_range(0..TRAIN_COUNT);
-            lire_chiffre(&mut image, false, id_image, false)?;
-            lire_chiffre(&mut verite, true, id_image, false)?;
-            prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
-            let cible = verite[0] as usize;
+            let image = donnees.image(id_image)?;
+            let cible = donnees.label(id_image)? as usize;
+            prediction_entrainement(poids, biais, image, &mut reseau, &mut reseau_acti);
             for (i, delta) in dneuronne[T_CERVEAU - 1].iter_mut().enumerate() {
                 *delta = reseau_acti[T_CERVEAU - 1][i] - usize::from(i == cible) as f64;
             }
@@ -368,26 +493,24 @@ fn evaluer_baseline(
     nom: &str,
     debut: usize,
     nombre: usize,
-    test: bool,
+    donnees: &Dataset,
 ) -> io::Result<()> {
-    let mut image = vec![0_u8; T_IMAGE];
-    let mut etiquette = [0_u8; 1];
     let mut perte = 0.0;
     let mut corrects = 0_usize;
     let mut sorties_finies = true;
     let mut ecart_somme_max = 0.0_f64;
     for index in debut..debut + nombre {
-        lire_chiffre(&mut image, false, index, test)?;
-        lire_chiffre(&mut etiquette, true, index, test)?;
-        let sortie = prediction(poids, biais, &image);
+        let image = donnees.image(index)?;
+        let etiquette = donnees.label(index)? as usize;
+        let sortie = prediction(poids, biais, image);
         sorties_finies &= sortie.iter().all(|valeur| valeur.is_finite());
         ecart_somme_max = ecart_somme_max.max((sortie.iter().sum::<f64>() - 1.0).abs());
-        corrects += usize::from(resultat(&sortie) == etiquette[0] as usize);
+        corrects += usize::from(resultat(&sortie) == etiquette);
         perte += sortie
             .iter()
             .enumerate()
             .map(|(classe, &valeur)| {
-                let cible = usize::from(classe == etiquette[0] as usize) as f64;
+                let cible = usize::from(classe == etiquette) as f64;
                 0.5 * (valeur - cible).powi(2)
             })
             .sum::<f64>();
@@ -403,22 +526,24 @@ fn evaluer_baseline(
 
 fn baseline() -> io::Result<()> {
     let debut = std::time::Instant::now();
+    let entrainement = Dataset::load("mnist/image_entrainement", "mnist/etiquette_entrainement")?;
+    let test = Dataset::load("mnist/image_test", "mnist/etiquette_test")?;
     let (mut poids, mut biais) = initialise_poids_frais(SEED);
     println!(
         "baseline fresh | seed {SEED} | sigmoid + squared error | init ±{INTERVALLE_DEPART:.8}"
     );
-    evaluer_baseline(&poids, &biais, "initial", 0, NB_CHIFFRE[2], true)?;
-    retro_propa_deterministe(&mut poids, &mut biais, SEED)?;
-    evaluer_baseline(&poids, &biais, "train", 0, TRAIN_COUNT, false)?;
+    evaluer_baseline(&poids, &biais, "initial", 0, NB_CHIFFRE[2], &test)?;
+    retro_propa_deterministe(&mut poids, &mut biais, SEED, &entrainement)?;
+    evaluer_baseline(&poids, &biais, "train", 0, TRAIN_COUNT, &entrainement)?;
     evaluer_baseline(
         &poids,
         &biais,
         "validation",
         TRAIN_COUNT,
         VALIDATION_COUNT,
-        false,
+        &entrainement,
     )?;
-    evaluer_baseline(&poids, &biais, "test", 0, NB_CHIFFRE[2], true)?;
+    evaluer_baseline(&poids, &biais, "test", 0, NB_CHIFFRE[2], &test)?;
     println!("runtime {:.3}s", debut.elapsed().as_secs_f64());
     Ok(())
 }
@@ -546,4 +671,68 @@ fn main() -> io::Result<()> {
     }
     enregistrer(&poids, &biais)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_idx() -> (Vec<u8>, Vec<u8>) {
+        let mut images = Vec::with_capacity(16 + T_IMAGE);
+        images.extend_from_slice(&2051_u32.to_be_bytes());
+        images.extend_from_slice(&1_u32.to_be_bytes());
+        images.extend_from_slice(&(DIM_IMAGE as u32).to_be_bytes());
+        images.extend_from_slice(&(DIM_IMAGE as u32).to_be_bytes());
+        images.extend(std::iter::repeat_n(127, T_IMAGE));
+        let mut labels = Vec::with_capacity(9);
+        labels.extend_from_slice(&2049_u32.to_be_bytes());
+        labels.extend_from_slice(&1_u32.to_be_bytes());
+        labels.push(7);
+        (images, labels)
+    }
+
+    #[test]
+    fn idx_loader_rejects_malformed_headers() {
+        let (mut images, labels) = valid_idx();
+        images[0..4].copy_from_slice(&123_u32.to_be_bytes());
+        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
+        assert!(error.to_string().contains("invalid image magic"));
+    }
+
+    #[test]
+    fn idx_loader_rejects_incorrect_lengths() {
+        let (mut images, labels) = valid_idx();
+        images.pop();
+        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
+        assert!(error.to_string().contains("invalid image file length"));
+
+        let (images, mut labels) = valid_idx();
+        labels.push(0);
+        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
+        assert!(error.to_string().contains("invalid label file length"));
+    }
+
+    #[test]
+    fn idx_loader_rejects_invalid_labels() {
+        let (images, mut labels) = valid_idx();
+        labels[8] = 10;
+        let error = Dataset::from_idx_bytes(&images, &labels).unwrap_err();
+        assert!(error.to_string().contains("outside 0..=9"));
+    }
+
+    #[test]
+    fn dataset_access_rejects_out_of_range_indices() {
+        let (images, labels) = valid_idx();
+        let dataset = Dataset::from_idx_bytes(&images, &labels).unwrap();
+        assert_eq!(dataset.image(0).unwrap().len(), T_IMAGE);
+        assert_eq!(dataset.label(0).unwrap(), 7);
+        assert_eq!(
+            dataset.image(1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            dataset.label(1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

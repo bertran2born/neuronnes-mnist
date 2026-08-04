@@ -32,3 +32,11 @@ cargo run --release -- baseline
 
 This confirms that the original training budget mostly moves all independent
 sigmoid outputs together and does not learn useful class discrimination.
+
+## In-memory IDX loader verification
+
+- Mathematical configuration: identical to the original baseline above
+- Metrics: identical to all six printed decimal places
+- Release runtime: 3.733 seconds (down from 4.634 seconds)
+- Validation: IDX magic numbers, counts, 28x28 dimensions, exact file lengths,
+  labels, and indices are checked before use
