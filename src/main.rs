@@ -15,8 +15,7 @@ const NB_ENTRAINEMENT: usize = 60_000;
 const NB_TEST: usize = 10_000;
 
 const T_PANIER: usize = 64;
-const NB_PANIER: usize = 9_380;
-const COEF_APPRENTISSAGE: f64 = 0.5;
+const NB_PANIER: usize = 28_125;
 
 const GRAINE_INITIALISATION: u64 = 42;
 const GRAINE_ECHANTILLONNAGE: u64 = 43;
@@ -265,8 +264,8 @@ impl Reseau {
         }
     }
 
-    fn appliquer_gradient(&mut self, gradient: &Gradient, taille_panier: usize) {
-        let facteur = COEF_APPRENTISSAGE / taille_panier as f64;
+    fn appliquer_gradient(&mut self, gradient: &Gradient, taille_panier: usize, taux: f64) {
+        let facteur = taux / taille_panier as f64;
 
         soustraire_gradient(
             &mut self.poids_entree_cachee,
@@ -311,6 +310,16 @@ fn sigmoid(valeur: f64) -> f64 {
     } else {
         let exponentielle = valeur.exp();
         exponentielle / (1.0 + exponentielle)
+    }
+}
+
+fn taux_apprentissage(mise_a_jour: usize) -> f64 {
+    if mise_a_jour < 9_380 {
+        0.5
+    } else if mise_a_jour < 18_750 {
+        0.2
+    } else {
+        0.1
     }
 }
 
@@ -404,11 +413,16 @@ fn entrainer(reseau: &mut Reseau, donnees: &Dataset) {
     println!(
         "entrainement | architecture {T_IMAGE} -> {T_CACHEE} -> {T_SORTIE} | \
 sigmoid + MSE | Xavier | lots {T_PANIER} | mises a jour {NB_PANIER} | \
-lr {COEF_APPRENTISSAGE} | threads {nombre_threads}"
+lr 0.5 -> 0.2 -> 0.1 | threads {nombre_threads}"
     );
 
     for mise_a_jour in 0..NB_PANIER {
         let pourcentage = 100 * mise_a_jour / NB_PANIER;
+        let taux = taux_apprentissage(mise_a_jour);
+
+        if matches!(mise_a_jour, 0 | 9_380 | 18_750) {
+            println!("taux d'apprentissage = {taux}");
+        }
 
         if pourcentage != dernier_pourcentage {
             println!("Apprentissage = {pourcentage} %");
@@ -446,7 +460,7 @@ lr {COEF_APPRENTISSAGE} | threads {nombre_threads}"
             gradient_total.ajouter(&espace.gradient);
         }
 
-        reseau.appliquer_gradient(&gradient_total, panier.len());
+        reseau.appliquer_gradient(&gradient_total, panier.len(), taux);
     }
 
     println!("Apprentissage = 100 %");
@@ -564,6 +578,16 @@ mod tests {
         sorties[4] = 1.0;
 
         assert_eq!(erreur_quadratique(&sorties, 4), 0.0);
+    }
+
+    #[test]
+    fn taux_apprentissage_diminue_aux_bonnes_mises_a_jour() {
+        assert_eq!(taux_apprentissage(0), 0.5);
+        assert_eq!(taux_apprentissage(9_379), 0.5);
+        assert_eq!(taux_apprentissage(9_380), 0.2);
+        assert_eq!(taux_apprentissage(18_749), 0.2);
+        assert_eq!(taux_apprentissage(18_750), 0.1);
+        assert_eq!(taux_apprentissage(NB_PANIER - 1), 0.1);
     }
 
     #[test]
