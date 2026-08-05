@@ -114,7 +114,6 @@ fn taux_apprentissage(mise_a_jour: usize) -> f64 {
 fn retro_propa(poids:&mut Vec<Vec<f64>>, biais:&mut Vec<Vec<f64>>) {
     let mut dpoids = Vec::new(); // futur gradient pour les poids
     let mut dbiais = Vec::new(); // futur gradient pour les biais
-    let taux = taux_apprentissage(pourcentage);
 
     for i in 0..T_CERVEAU-1 { // intialise les gradients
         dpoids.push(vec![0.;CERVEAU[i]*CERVEAU[i+1]]);
@@ -137,6 +136,7 @@ fn retro_propa(poids:&mut Vec<Vec<f64>>, biais:&mut Vec<Vec<f64>>) {
     let mut influence_neuro; // influence de chaque neuronne sur le résultat final
     println!("");
     for pourcentage in 0..NB_PANIER { // pour chaque panier de test
+        let taux = taux_apprentissage(pourcentage);
         println!("Apprentissage = {} %", 100*pourcentage/NB_PANIER);
         for _ in 0..T_PANIER { // pour chaque image dans le panier
             id_image = generateur.random_range(0..NB_CHIFFRE[0]);
