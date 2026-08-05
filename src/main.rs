@@ -1,319 +1,615 @@
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::io;
-use rand::rng;
-use rand::Rng;
-use std::io::Write;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Instant;
 
-//[image entrainement, etiquette entrainement, image test, etiquette test]
-const DECALAGE_ENTETE: [usize;4] = [16, 8, 16, 8];
-const NB_CHIFFRE: [usize;4] = [60000, 60000, 10000, 10000];
 const DIM_IMAGE: usize = 28;
-const T_IMAGE: usize = DIM_IMAGE*DIM_IMAGE;
-const CERVEAU: [usize;3] = [T_IMAGE, 20, 10];
-const T_CERVEAU: usize = CERVEAU.len();
+const T_IMAGE: usize = DIM_IMAGE * DIM_IMAGE;
+const T_CACHEE: usize = 20;
+const T_SORTIE: usize = 10;
+
+const NB_ENTRAINEMENT: usize = 60_000;
+const NB_TEST: usize = 10_000;
+
 const T_PANIER: usize = 64;
-const NB_PANIER: usize = 28_125;
-const TEST: usize = 0; // 0 si on veut faire l'apprentissage, un entier positif sinon
-const NORMALISATION: f64 = 255.;
-const INTERVALLE_DEPART: f64 = 5./T_IMAGE as f64;
+const NB_PANIER: usize = 9_380;
 const COEF_APPRENTISSAGE: f64 = 0.5;
 
-fn lire_chiffre(image:&mut Vec<u8>, etiquette:bool, n:usize, test:bool) -> io::Result<()> {
-    let mut fichier;
-    let deca;
-    let mut t_image = 1;
-    if test {
-        if etiquette {fichier = File::open("mnist/etiquette_test")?;deca = DECALAGE_ENTETE[3]}
-        else {fichier = File::open("mnist/image_test")?;deca = DECALAGE_ENTETE[2];t_image = T_IMAGE}
-    }
-    else {
-        if etiquette {fichier = File::open("mnist/etiquette_entrainement")?;deca = DECALAGE_ENTETE[1]}
-        else {fichier = File::open("mnist/image_entrainement")?;
-            deca = DECALAGE_ENTETE[0];t_image = T_IMAGE}
-    }
-    fichier.seek(SeekFrom::Start((deca+n*t_image) as u64))?;
-    fichier.read_exact(image)?;
-    Ok(())
+const GRAINE_INITIALISATION: u64 = 42;
+const GRAINE_ECHANTILLONNAGE: u64 = 43;
+
+const FICHIER_IMAGES_ENTRAINEMENT: &str = "mnist/image_entrainement";
+const FICHIER_ETIQUETTES_ENTRAINEMENT: &str = "mnist/etiquette_entrainement";
+const FICHIER_IMAGES_TEST: &str = "mnist/image_test";
+const FICHIER_ETIQUETTES_TEST: &str = "mnist/etiquette_test";
+const FICHIER_MODELE: &str = "784.20.10.bin";
+
+#[derive(Debug)]
+struct Dataset {
+    images: Vec<u8>,
+    etiquettes: Vec<u8>,
 }
 
-fn affiche(n: usize, test: bool) {
-    let mut image = vec![0; T_IMAGE];
-    lire_chiffre(&mut image, false, n, test)
-    .expect("impossible de lire l'image");
-    println!();
-    for i in 0..DIM_IMAGE {
-        for j in 0..DIM_IMAGE {
-            if image[DIM_IMAGE * i + j] >= 128 {
-                print!("#");
-            } else {
-                print!(" ");
-            }
+impl Dataset {
+    fn charger(
+        chemin_images: impl AsRef<Path>,
+        chemin_etiquettes: impl AsRef<Path>,
+        nombre_attendu: usize,
+    ) -> io::Result<Self> {
+        let octets_images = fs::read(chemin_images)?;
+        let octets_etiquettes = fs::read(chemin_etiquettes)?;
+
+        Self::depuis_idx(&octets_images, &octets_etiquettes, nombre_attendu)
+    }
+
+    fn depuis_idx(
+        octets_images: &[u8],
+        octets_etiquettes: &[u8],
+        nombre_attendu: usize,
+    ) -> io::Result<Self> {
+        let magie_images = lire_u32_be(octets_images, 0, "images")?;
+        let nombre_images = lire_u32_be(octets_images, 4, "images")? as usize;
+        let lignes = lire_u32_be(octets_images, 8, "images")? as usize;
+        let colonnes = lire_u32_be(octets_images, 12, "images")? as usize;
+
+        let magie_etiquettes = lire_u32_be(octets_etiquettes, 0, "etiquettes")?;
+        let nombre_etiquettes = lire_u32_be(octets_etiquettes, 4, "etiquettes")? as usize;
+
+        if magie_images != 2051 {
+            return donnees_invalides(format!(
+                "nombre magique des images invalide: {magie_images}, attendu 2051"
+            ));
         }
-        println!();
-    }
-    let mut etiquette = vec![0_u8; 1];
-    lire_chiffre(&mut etiquette, true, n, test)
-    .expect("impossible de lire l'etiquette");
-    println!("Vraie valeur = {}", etiquette[0]);
-}
 
-fn nom_fichier() -> String {
-    let mut nom:String = "".to_string();
-    for i in 0..T_CERVEAU {
-        nom += &CERVEAU[i].to_string();
-        nom += "."
-    }
-    nom += "bin";
-    nom
-}
-
-fn enregistrer(poids:&Vec<Vec<f64>>, biais:&Vec<Vec<f64>>) -> io::Result<()> {
-    // enregistre les poids suivis des biais
-    let mut fichier = File::create(&nom_fichier())?;
-    for p in poids {
-        for m in p {
-            fichier.write_all(&m.to_le_bytes())?;
+        if magie_etiquettes != 2049 {
+            return donnees_invalides(format!(
+                "nombre magique des etiquettes invalide: {magie_etiquettes}, attendu 2049"
+            ));
         }
-    }
-    for b in biais {
-        for l in b {
-            fichier.write_all(&l.to_le_bytes())?;
+
+        if nombre_images != nombre_etiquettes {
+            return donnees_invalides(format!(
+                "{nombre_images} images mais {nombre_etiquettes} etiquettes"
+            ));
         }
-    }
-    Ok(())
-}
 
-fn initialise_poids() -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
-    let mut generateur = rng();
-    let mut poids = Vec::new();
-    let mut biais = Vec::new();
-    for i in 0..T_CERVEAU - 1 {
-        let limite =
-        (6.0 / (CERVEAU[i] + CERVEAU[i + 1]) as f64).sqrt();
-        let mut couche = Vec::new();
-        for _ in 0..CERVEAU[i] * CERVEAU[i + 1] {
-            couche.push(generateur.random_range(-limite..=limite));
+        if nombre_images != nombre_attendu {
+            return donnees_invalides(format!(
+                "{nombre_images} exemples, attendu {nombre_attendu}"
+            ));
         }
-        poids.push(couche);
-        biais.push(vec![0.0; CERVEAU[i + 1]]);
-    }
-    (poids, biais)
-}
 
-fn taux_apprentissage(mise_a_jour: usize) -> f64 {
-    if mise_a_jour < 9_380 {
-        0.5
-    } else if mise_a_jour < 18_750 {
-        0.2
-    } else {
-        0.1
-    }
-}
-
-fn retro_propa(poids:&mut Vec<Vec<f64>>, biais:&mut Vec<Vec<f64>>) {
-    let mut dpoids = Vec::new(); // futur gradient pour les poids
-    let mut dbiais = Vec::new(); // futur gradient pour les biais
-
-    for i in 0..T_CERVEAU-1 { // intialise les gradients
-        dpoids.push(vec![0.;CERVEAU[i]*CERVEAU[i+1]]);
-        dbiais.push(vec![0.;CERVEAU[i+1]]);
-    }
-    // mémorise l'état du reseau pour éviter des calcules redondants
-    let mut reseau = Vec::new();
-    let mut reseau_acti = Vec::new();
-    let mut dneuronne = Vec::new(); // influence de chaque neuronne sur le résultat final
-    for i in 0..CERVEAU.len() {
-        reseau.push(vec![0.;CERVEAU[i]]);
-        reseau_acti.push(vec![0.;CERVEAU[i]]);
-        dneuronne.push(vec![0.;CERVEAU[i]])
-    }
-    let mut image = vec![0;T_IMAGE]; // image que l'on teste
-    let mut verite = vec![0]; // ce qu'on est sensé trouver
-    let mut veri; // idem en format usize
-    let mut generateur = rng();
-    let mut id_image; // position de l'image dans la banque de test
-    let mut influence_neuro; // influence de chaque neuronne sur le résultat final
-    println!("");
-    for pourcentage in 0..NB_PANIER { // pour chaque panier de test
-        let taux = taux_apprentissage(pourcentage);
-        println!("Apprentissage = {} %", 100*pourcentage/NB_PANIER);
-        for _ in 0..T_PANIER { // pour chaque image dans le panier
-            id_image = generateur.random_range(0..NB_CHIFFRE[0]);
-            let _ = lire_chiffre(&mut image, false, id_image, false);
-            let _ = lire_chiffre(&mut verite, true, id_image, false);
-            prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
-            veri = verite[0] as usize;
-            // calcule dneuronne
-            for i in 0..CERVEAU[T_CERVEAU-1] {
-                if i != veri {dneuronne[T_CERVEAU-1][i] = reseau_acti[T_CERVEAU-1][i]}
-                else {dneuronne[T_CERVEAU-1][i] = reseau_acti[T_CERVEAU-1][i]-1.}
-            }
-            for i in 0..T_CERVEAU-2 { // pour chaque couche
-                for j in 0..CERVEAU[T_CERVEAU-2-i] { // pour chaque neuronne dans cette couche
-                    influence_neuro = 0.;
-                    for k in 0..CERVEAU[T_CERVEAU-1-i] { // on calcule l'importance du neuronne dans le résultat final
-                        influence_neuro +=
-                        poids[T_CERVEAU-2-i][k*CERVEAU[T_CERVEAU-2-i]+j]*dactivation(reseau[T_CERVEAU-1-i][k])*dneuronne[T_CERVEAU-1-i][k]
-                    }
-                    dneuronne[T_CERVEAU-2-i][j] = influence_neuro
-                }
-            }
-            // calcule le gradient
-            for i in 0..T_CERVEAU-1 {
-                for j in 0..CERVEAU[i+1] {
-                    dbiais[i][j] += dactivation(reseau[i+1][j])*dneuronne[i+1][j];
-                    for k in 0..CERVEAU[i] {
-                        dpoids[i][j*CERVEAU[i]+k] += reseau_acti[i][k]*dactivation(reseau[i+1][j])*dneuronne[i+1][j]
-                    }
-                }
-            }
+        if (lignes, colonnes) != (DIM_IMAGE, DIM_IMAGE) {
+            return donnees_invalides(format!(
+                "dimensions {lignes}x{colonnes}, attendu {DIM_IMAGE}x{DIM_IMAGE}"
+            ));
         }
-        // met à jour les poids et les biais
-        for i in 0..poids.len() {
-            for j in 0..poids[i].len() {
-                poids[i][j] -=    taux * dpoids[i][j] / T_PANIER as f64;
-            }
+
+        let nombre_pixels = nombre_images
+            .checked_mul(T_IMAGE)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "taille IDX excessive"))?;
+
+        let taille_images_attendue = 16_usize
+            .checked_add(nombre_pixels)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "taille IDX excessive"))?;
+
+        let taille_etiquettes_attendue = 8_usize
+            .checked_add(nombre_etiquettes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "taille IDX excessive"))?;
+
+        if octets_images.len() != taille_images_attendue {
+            return donnees_invalides(format!(
+                "fichier d'images de {} octets, attendu {taille_images_attendue}",
+                octets_images.len()
+            ));
         }
-        for i in 0..biais.len() {
-            for j in 0..biais[i].len() {
-                biais[i][j] -= taux*dbiais[i][j]/T_PANIER as f64
-            }
+
+        if octets_etiquettes.len() != taille_etiquettes_attendue {
+            return donnees_invalides(format!(
+                "fichier d'etiquettes de {} octets, attendu {taille_etiquettes_attendue}",
+                octets_etiquettes.len()
+            ));
         }
-        dbiais = dbiais.iter().map(|v| v.iter().map(|_| 0.).collect::<Vec<f64>>()).collect();
-        dpoids = dpoids.iter().map(|v| v.iter().map(|_| 0.).collect::<Vec<f64>>()).collect()
+
+        let etiquettes = octets_etiquettes[8..].to_vec();
+
+        if let Some((index, etiquette)) = etiquettes
+            .iter()
+            .enumerate()
+            .find(|(_, etiquette)| **etiquette >= T_SORTIE as u8)
+        {
+            return donnees_invalides(format!("etiquette {etiquette} invalide a l'indice {index}"));
+        }
+
+        Ok(Self {
+            images: octets_images[16..].to_vec(),
+            etiquettes,
+        })
     }
-    println!("Apprentissage = 100 %");
-    println!("")
-}
 
-fn max(a:f64, b:f64) -> f64 {
-    if a < b {return b}
-    a
-}
-
-// fn activation(v:f64) -> f64 {
-//     max(0., v)
-// }
-// fn dactivation(v:f64) -> f64 {
-//     if v <= 0. {return 0.}
-//     1.
-// }
-fn activation(v: f64) -> f64 {
-    1.0 / (1.0 + (-v).exp())
-}
-
-fn dactivation(v: f64) -> f64 {
-    let a = activation(v);
-    a * (1.0 - a)
-}
-
-fn prediction_entrainement(poids:&Vec<Vec<f64>>, biais:&Vec<Vec<f64>>, image:&Vec<u8>, reseau:&mut Vec<Vec<f64>>, reseau_acti:&mut Vec<Vec<f64>>) {
-    // renvoie l'état de tout le réseau pour une image donnée
-    for i in 0..image.len() {
-        reseau[0][i] = image[i] as f64/NORMALISATION -0.5;
-        reseau_acti[0][i] = image[i] as f64/NORMALISATION -0.5
+    fn len(&self) -> usize {
+        self.etiquettes.len()
     }
-    let mut somme;
-    for i in 0..T_CERVEAU-1 { // pour chaque couche
-        for j in 0..CERVEAU[i+1] { // pour chaque neuronne calcule les dépendances
-            somme = 0.;
-            for k in 0..CERVEAU[i] {
-                somme += poids[i][j*CERVEAU[i]+k]*reseau_acti[i][k]
-            }
-            reseau[i+1][j] = somme+biais[i][j];
-            reseau_acti[i+1][j] = activation(reseau[i+1][j])
+
+    fn image(&self, index: usize) -> &[u8] {
+        let debut = index * T_IMAGE;
+        &self.images[debut..debut + T_IMAGE]
+    }
+
+    fn etiquette(&self, index: usize) -> usize {
+        self.etiquettes[index] as usize
+    }
+}
+
+fn lire_u32_be(octets: &[u8], decalage: usize, type_fichier: &str) -> io::Result<u32> {
+    let champ = octets.get(decalage..decalage + 4).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("entete IDX {type_fichier} tronquee"),
+        )
+    })?;
+
+    Ok(u32::from_be_bytes(
+        champ.try_into().expect("le champ contient quatre octets"),
+    ))
+}
+
+fn donnees_invalides<T>(message: impl Into<String>) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, message.into()))
+}
+
+struct Reseau {
+    poids_entree_cachee: Vec<f64>,
+    biais_cachee: Vec<f64>,
+    poids_cachee_sortie: Vec<f64>,
+    biais_sortie: Vec<f64>,
+}
+
+impl Reseau {
+    fn xavier(graine: u64) -> Self {
+        let mut generateur = StdRng::seed_from_u64(graine);
+
+        let limite_entree_cachee = (6.0 / (T_IMAGE + T_CACHEE) as f64).sqrt();
+        let limite_cachee_sortie = (6.0 / (T_CACHEE + T_SORTIE) as f64).sqrt();
+
+        Self {
+            poids_entree_cachee: valeurs_aleatoires(
+                &mut generateur,
+                T_IMAGE * T_CACHEE,
+                limite_entree_cachee,
+            ),
+            biais_cachee: vec![0.0; T_CACHEE],
+            poids_cachee_sortie: valeurs_aleatoires(
+                &mut generateur,
+                T_CACHEE * T_SORTIE,
+                limite_cachee_sortie,
+            ),
+            biais_sortie: vec![0.0; T_SORTIE],
         }
     }
-}
 
-fn prediction(
-poids: &[Vec<f64>], biais: &[Vec<f64>], image: &[u8], ) -> Vec<f64> {
-    // renvoie la probabilité pour chaque neuronne de la sortie que ce soit l'heureux élu
-    let mut image64 = Vec::new(); // image (au sens mathématique) de l'image par une couche de neuronnes
-    for i in image {image64.push(*i as f64/NORMALISATION -0.5)} // converti l'image en f64
-    let mut somme;
-    for i in 0..T_CERVEAU-1 { // pour chaque couche
-        let mut image2:Vec<f64> = vec![0.;CERVEAU[i+1]];
-        for j in 0..CERVEAU[i+1] { // pour chaque neuronne calcule les dépendances
-            somme = 0.;
-            for k in 0..CERVEAU[i] {
-                somme += poids[i][j*CERVEAU[i]+k]*image64[k]
-            }
-            image2[j] = activation(somme+biais[i][j]); // ajout du biais et de la fonction d'activation
+    fn propagation(&self, image: &[u8], cache: &mut CachePropagation) {
+        for (entree, pixel) in cache.entree.iter_mut().zip(image) {
+            *entree = *pixel as f64 / 255.0 - 0.5;
         }
-        image64 = image2
-    }
-    image64
-}
 
-fn resultat(predic:&Vec<f64>) -> usize {
-    // renvoie l'indice du neuronne de la dernière couche qui a le plus grand indice de confiance
-    let mut maxi = (0, -1.);
-    for i in 0..predic.len() {
-        if predic[i] > maxi.1 {maxi = (i, predic[i])}
-    }
-    return maxi.0
-}
+        for (neurone, ligne_poids) in self.poids_entree_cachee.chunks_exact(T_IMAGE).enumerate() {
+            let somme = self.biais_cachee[neurone]
+                + ligne_poids
+                    .iter()
+                    .zip(&cache.entree)
+                    .map(|(poids, entree)| poids * entree)
+                    .sum::<f64>();
 
-fn test(poids:&Vec<Vec<f64>>, biais: &Vec<Vec<f64>>, nb_test:usize) {
-    let mut generateur = rng();
-    let mut image = vec![0;T_IMAGE]; // image que l'on teste
-    let mut verite = vec![0]; // ce qu'on est sensé trouver
-    let mut id_image;
-    let mut reseau = Vec::new();
-    let mut reseau_acti = Vec::new();
-    let mut dneuronne = Vec::new(); // influence de chaque neuronne sur le résultat final
-    for i in 0..CERVEAU.len() {
-        reseau.push(vec![0.;CERVEAU[i]]);
-        reseau_acti.push(vec![0.;CERVEAU[i]]);
-        dneuronne.push(vec![0.;CERVEAU[i]])
-    }
-    for _ in 0..nb_test {
-        id_image = generateur.random_range(0..NB_CHIFFRE[2]);
-        let _ = lire_chiffre(&mut image, false, id_image, true);
-        let _ = lire_chiffre(&mut verite, true, id_image, true);
-        let predic = prediction(poids, biais, &image);
-        prediction_entrainement(poids, biais, &image, &mut reseau, &mut reseau_acti);
-        // println!("{:?}", reseau);
-        affiche(id_image, true);
-        println!("Valeur prédie = {}", resultat(&predic));
-        for i in 0..10 {print!("{} ", i)}
-        println!("");
-        for i in 0..10 {print!("{} ", predic[i])}
-        println!("");
-        println!("");
-    }
-}
+            cache.cachee[neurone] = sigmoid(somme);
+        }
 
-fn mesure_test(
-poids: &[Vec<f64>], biais: &[Vec<f64>], ) -> io::Result<()> {
-    let mut image = vec![0_u8; T_IMAGE];
-    let mut etiquette = vec![0_u8; 1];
-    let mut correctes = 0;
-    let mut perte = 0.0;
-    for id_image in 0..NB_CHIFFRE[2] {
-        lire_chiffre(&mut image, false, id_image, true)?;
-        lire_chiffre(&mut etiquette, true, id_image, true)?;
-        let cible = etiquette[0] as usize;
-        let sorties = prediction(poids, biais, &image);
-        let prediction = resultat(&sorties);
-        correctes += usize::from(prediction == cible);
-        for (classe, &sortie) in sorties.iter().enumerate() {
+        for (classe, ligne_poids) in self.poids_cachee_sortie.chunks_exact(T_CACHEE).enumerate() {
+            let somme = self.biais_sortie[classe]
+                + ligne_poids
+                    .iter()
+                    .zip(&cache.cachee)
+                    .map(|(poids, activation)| poids * activation)
+                    .sum::<f64>();
+
+            cache.sortie[classe] = sigmoid(somme);
+        }
+    }
+
+    fn accumuler_gradient(&self, image: &[u8], cible: usize, espace: &mut EspaceTravail) {
+        self.propagation(image, &mut espace.cache);
+
+        let mut delta_sortie = [0.0; T_SORTIE];
+
+        for (classe, (delta, sortie)) in delta_sortie
+            .iter_mut()
+            .zip(&espace.cache.sortie)
+            .enumerate()
+        {
             let valeur_attendue = if classe == cible { 1.0 } else { 0.0 };
-            perte += 0.5 * (sortie - valeur_attendue).powi(2);
+            *delta = (sortie - valeur_attendue) * sortie * (1.0 - sortie);
+
+            espace.gradient.biais_sortie[classe] += *delta;
+
+            let debut = classe * T_CACHEE;
+            let ligne_gradient = &mut espace.gradient.poids_cachee_sortie[debut..debut + T_CACHEE];
+
+            for (gradient, activation) in ligne_gradient.iter_mut().zip(&espace.cache.cachee) {
+                *gradient += *delta * activation;
+            }
+        }
+
+        for neurone in 0..T_CACHEE {
+            let propage = delta_sortie
+                .iter()
+                .enumerate()
+                .map(|(classe, delta)| {
+                    self.poids_cachee_sortie[classe * T_CACHEE + neurone] * delta
+                })
+                .sum::<f64>();
+
+            let activation = espace.cache.cachee[neurone];
+            let delta_cachee = propage * activation * (1.0 - activation);
+
+            espace.gradient.biais_cachee[neurone] += delta_cachee;
+
+            let debut = neurone * T_IMAGE;
+            let ligne_gradient = &mut espace.gradient.poids_entree_cachee[debut..debut + T_IMAGE];
+
+            for (gradient, entree) in ligne_gradient.iter_mut().zip(&espace.cache.entree) {
+                *gradient += delta_cachee * entree;
+            }
         }
     }
+
+    fn appliquer_gradient(&mut self, gradient: &Gradient, taille_panier: usize) {
+        let facteur = COEF_APPRENTISSAGE / taille_panier as f64;
+
+        soustraire_gradient(
+            &mut self.poids_entree_cachee,
+            &gradient.poids_entree_cachee,
+            facteur,
+        );
+        soustraire_gradient(&mut self.biais_cachee, &gradient.biais_cachee, facteur);
+        soustraire_gradient(
+            &mut self.poids_cachee_sortie,
+            &gradient.poids_cachee_sortie,
+            facteur,
+        );
+        soustraire_gradient(&mut self.biais_sortie, &gradient.biais_sortie, facteur);
+    }
+
+    fn enregistrer(&self, chemin: impl AsRef<Path>) -> io::Result<()> {
+        let mut fichier = File::create(chemin)?;
+
+        for valeur in self
+            .poids_entree_cachee
+            .iter()
+            .chain(&self.poids_cachee_sortie)
+            .chain(&self.biais_cachee)
+            .chain(&self.biais_sortie)
+        {
+            fichier.write_all(&valeur.to_le_bytes())?;
+        }
+
+        fichier.flush()
+    }
+}
+
+fn valeurs_aleatoires(generateur: &mut StdRng, nombre: usize, limite: f64) -> Vec<f64> {
+    (0..nombre)
+        .map(|_| generateur.random_range(-limite..=limite))
+        .collect()
+}
+
+fn sigmoid(valeur: f64) -> f64 {
+    if valeur >= 0.0 {
+        1.0 / (1.0 + (-valeur).exp())
+    } else {
+        let exponentielle = valeur.exp();
+        exponentielle / (1.0 + exponentielle)
+    }
+}
+
+fn soustraire_gradient(parametres: &mut [f64], gradient: &[f64], facteur: f64) {
+    for (parametre, derivee) in parametres.iter_mut().zip(gradient) {
+        *parametre -= facteur * derivee;
+    }
+}
+
+struct CachePropagation {
+    entree: Vec<f64>,
+    cachee: Vec<f64>,
+    sortie: Vec<f64>,
+}
+
+impl CachePropagation {
+    fn nouveau() -> Self {
+        Self {
+            entree: vec![0.0; T_IMAGE],
+            cachee: vec![0.0; T_CACHEE],
+            sortie: vec![0.0; T_SORTIE],
+        }
+    }
+}
+
+struct Gradient {
+    poids_entree_cachee: Vec<f64>,
+    biais_cachee: Vec<f64>,
+    poids_cachee_sortie: Vec<f64>,
+    biais_sortie: Vec<f64>,
+}
+
+impl Gradient {
+    fn nouveau() -> Self {
+        Self {
+            poids_entree_cachee: vec![0.0; T_IMAGE * T_CACHEE],
+            biais_cachee: vec![0.0; T_CACHEE],
+            poids_cachee_sortie: vec![0.0; T_CACHEE * T_SORTIE],
+            biais_sortie: vec![0.0; T_SORTIE],
+        }
+    }
+
+    fn mettre_a_zero(&mut self) {
+        self.poids_entree_cachee.fill(0.0);
+        self.biais_cachee.fill(0.0);
+        self.poids_cachee_sortie.fill(0.0);
+        self.biais_sortie.fill(0.0);
+    }
+
+    fn ajouter(&mut self, autre: &Self) {
+        ajouter_vecteurs(&mut self.poids_entree_cachee, &autre.poids_entree_cachee);
+        ajouter_vecteurs(&mut self.biais_cachee, &autre.biais_cachee);
+        ajouter_vecteurs(&mut self.poids_cachee_sortie, &autre.poids_cachee_sortie);
+        ajouter_vecteurs(&mut self.biais_sortie, &autre.biais_sortie);
+    }
+}
+
+fn ajouter_vecteurs(destination: &mut [f64], source: &[f64]) {
+    for (destination, source) in destination.iter_mut().zip(source) {
+        *destination += source;
+    }
+}
+
+struct EspaceTravail {
+    cache: CachePropagation,
+    gradient: Gradient,
+}
+
+impl EspaceTravail {
+    fn nouveau() -> Self {
+        Self {
+            cache: CachePropagation::nouveau(),
+            gradient: Gradient::nouveau(),
+        }
+    }
+}
+
+fn entrainer(reseau: &mut Reseau, donnees: &Dataset) {
+    assert_eq!(donnees.len(), NB_ENTRAINEMENT);
+
+    let nombre_threads = rayon::current_num_threads().clamp(1, T_PANIER);
+    let mut espaces = (0..nombre_threads)
+        .map(|_| EspaceTravail::nouveau())
+        .collect::<Vec<_>>();
+
+    let mut gradient_total = Gradient::nouveau();
+    let mut panier = vec![0_usize; T_PANIER];
+    let mut generateur = StdRng::seed_from_u64(GRAINE_ECHANTILLONNAGE);
+    let mut dernier_pourcentage = usize::MAX;
+
     println!(
-    "test | perte {:.6} | exactitude {:.2}% | {}/{}", perte / NB_CHIFFRE[2] as f64, 100.0 * correctes as f64 / NB_CHIFFRE[2] as f64, correctes, NB_CHIFFRE[2], );
+        "entrainement | architecture {T_IMAGE} -> {T_CACHEE} -> {T_SORTIE} | \
+sigmoid + MSE | Xavier | lots {T_PANIER} | mises a jour {NB_PANIER} | \
+lr {COEF_APPRENTISSAGE} | threads {nombre_threads}"
+    );
+
+    for mise_a_jour in 0..NB_PANIER {
+        let pourcentage = 100 * mise_a_jour / NB_PANIER;
+
+        if pourcentage != dernier_pourcentage {
+            println!("Apprentissage = {pourcentage} %");
+            dernier_pourcentage = pourcentage;
+        }
+
+        for index in &mut panier {
+            *index = generateur.random_range(0..NB_ENTRAINEMENT);
+        }
+
+        let nombre_espaces = espaces.len();
+        let reseau_lecture: &Reseau = reseau;
+
+        espaces
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(numero_espace, espace)| {
+                espace.gradient.mettre_a_zero();
+
+                let debut = numero_espace * panier.len() / nombre_espaces;
+                let fin = (numero_espace + 1) * panier.len() / nombre_espaces;
+
+                for &index in &panier[debut..fin] {
+                    reseau_lecture.accumuler_gradient(
+                        donnees.image(index),
+                        donnees.etiquette(index),
+                        espace,
+                    );
+                }
+            });
+
+        gradient_total.mettre_a_zero();
+
+        for espace in &espaces {
+            gradient_total.ajouter(&espace.gradient);
+        }
+
+        reseau.appliquer_gradient(&gradient_total, panier.len());
+    }
+
+    println!("Apprentissage = 100 %");
+}
+
+fn classe_predite(sorties: &[f64]) -> usize {
+    sorties
+        .iter()
+        .enumerate()
+        .max_by(|gauche, droite| gauche.1.total_cmp(droite.1))
+        .map_or(0, |(classe, _)| classe)
+}
+
+fn erreur_quadratique(sorties: &[f64], cible: usize) -> f64 {
+    0.5 * sorties
+        .iter()
+        .enumerate()
+        .map(|(classe, sortie)| {
+            let valeur_attendue = if classe == cible { 1.0 } else { 0.0 };
+            (sortie - valeur_attendue).powi(2)
+        })
+        .sum::<f64>()
+}
+
+fn evaluer(reseau: &Reseau, donnees: &Dataset) -> (f64, usize) {
+    let (perte_totale, correctes) = (0..donnees.len())
+        .into_par_iter()
+        .map_init(CachePropagation::nouveau, |cache, index| {
+            reseau.propagation(donnees.image(index), cache);
+
+            let cible = donnees.etiquette(index);
+            let perte = erreur_quadratique(&cache.sortie, cible);
+            let correcte = usize::from(classe_predite(&cache.sortie) == cible);
+
+            (perte, correcte)
+        })
+        .reduce(
+            || (0.0, 0),
+            |gauche, droite| (gauche.0 + droite.0, gauche.1 + droite.1),
+        );
+
+    (perte_totale / donnees.len() as f64, correctes)
+}
+
+fn main() -> io::Result<()> {
+    let debut_total = Instant::now();
+
+    let debut_chargement = Instant::now();
+
+    let entrainement = Dataset::charger(
+        FICHIER_IMAGES_ENTRAINEMENT,
+        FICHIER_ETIQUETTES_ENTRAINEMENT,
+        NB_ENTRAINEMENT,
+    )?;
+
+    let test = Dataset::charger(FICHIER_IMAGES_TEST, FICHIER_ETIQUETTES_TEST, NB_TEST)?;
+
+    println!(
+        "MNIST charge et valide en {:.3}s",
+        debut_chargement.elapsed().as_secs_f64()
+    );
+
+    let mut reseau = Reseau::xavier(GRAINE_INITIALISATION);
+
+    let debut_entrainement = Instant::now();
+    entrainer(&mut reseau, &entrainement);
+    println!(
+        "entrainement termine en {:.3}s",
+        debut_entrainement.elapsed().as_secs_f64()
+    );
+
+    let debut_test = Instant::now();
+    let (perte, correctes) = evaluer(&reseau, &test);
+
+    println!(
+        "test | perte {:.6} | exactitude {:.2}% | {correctes}/{NB_TEST}",
+        perte,
+        100.0 * correctes as f64 / NB_TEST as f64
+    );
+    println!("test termine en {:.3}s", debut_test.elapsed().as_secs_f64());
+
+    reseau.enregistrer(FICHIER_MODELE)?;
+    println!("modele enregistre dans {FICHIER_MODELE}");
+    println!("duree totale {:.3}s", debut_total.elapsed().as_secs_f64());
+
     Ok(())
 }
 
-fn main() {
-    let (mut poids, mut biais) = initialise_poids();
-    retro_propa(&mut poids, &mut biais);
-    mesure_test(&poids, &biais)
-    .expect("impossible d'evaluer le reseau");
-    enregistrer(&poids, &biais)
-    .expect("impossible d'enregistrer le modele");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigmoid_reste_finie_pour_des_valeurs_extremes() {
+        for valeur in [-1_000.0, -10.0, 0.0, 10.0, 1_000.0] {
+            let sortie = sigmoid(valeur);
+            assert!(sortie.is_finite());
+            assert!((0.0..=1.0).contains(&sortie));
+        }
+    }
+
+    #[test]
+    fn xavier_produit_les_bonnes_dimensions() {
+        let reseau = Reseau::xavier(42);
+
+        assert_eq!(reseau.poids_entree_cachee.len(), T_IMAGE * T_CACHEE);
+        assert_eq!(reseau.biais_cachee.len(), T_CACHEE);
+        assert_eq!(reseau.poids_cachee_sortie.len(), T_CACHEE * T_SORTIE);
+        assert_eq!(reseau.biais_sortie.len(), T_SORTIE);
+    }
+
+    #[test]
+    fn erreur_quadratique_est_nulle_pour_la_cible_parfaite() {
+        let mut sorties = [0.0; T_SORTIE];
+        sorties[4] = 1.0;
+
+        assert_eq!(erreur_quadratique(&sorties, 4), 0.0);
+    }
+
+    #[test]
+    fn somme_des_gradients_locaux_egale_gradient_sequentiel() {
+        let reseau = Reseau::xavier(42);
+        let image_noire = vec![0_u8; T_IMAGE];
+        let image_blanche = vec![255_u8; T_IMAGE];
+
+        let mut sequentiel = EspaceTravail::nouveau();
+        reseau.accumuler_gradient(&image_noire, 2, &mut sequentiel);
+        reseau.accumuler_gradient(&image_blanche, 7, &mut sequentiel);
+
+        let mut local_a = EspaceTravail::nouveau();
+        let mut local_b = EspaceTravail::nouveau();
+        reseau.accumuler_gradient(&image_noire, 2, &mut local_a);
+        reseau.accumuler_gradient(&image_blanche, 7, &mut local_b);
+        local_a.gradient.ajouter(&local_b.gradient);
+
+        for (attendu, obtenu) in sequentiel
+            .gradient
+            .poids_entree_cachee
+            .iter()
+            .zip(&local_a.gradient.poids_entree_cachee)
+            .chain(
+                sequentiel
+                    .gradient
+                    .biais_cachee
+                    .iter()
+                    .zip(&local_a.gradient.biais_cachee),
+            )
+            .chain(
+                sequentiel
+                    .gradient
+                    .poids_cachee_sortie
+                    .iter()
+                    .zip(&local_a.gradient.poids_cachee_sortie),
+            )
+            .chain(
+                sequentiel
+                    .gradient
+                    .biais_sortie
+                    .iter()
+                    .zip(&local_a.gradient.biais_sortie),
+            )
+        {
+            assert!((attendu - obtenu).abs() < 1e-12);
+        }
+    }
 }
