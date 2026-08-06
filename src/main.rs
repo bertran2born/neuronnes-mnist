@@ -1,8 +1,10 @@
 use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::time::Instant;
 
@@ -11,11 +13,20 @@ const T_IMAGE: usize = DIM_IMAGE * DIM_IMAGE;
 const T_CACHEE: usize = 20;
 const T_SORTIE: usize = 10;
 
-const NB_ENTRAINEMENT: usize = 60_000;
+const NB_DONNEES_ENTRAINEMENT: usize = 60_000;
+const NB_APPRENTISSAGE: usize = 55_000;
+const NB_VALIDATION: usize = 5_000;
 const NB_TEST: usize = 10_000;
 
+const CHECKPOINTS_EPOQUES: [usize; 7] = [11, 22, 33, 44, 55, 66, 77];
+
+// Laisser false pendant la recherche des hyperparamètres.
+// Passer à true une seule fois pour la configuration finalement retenue.
+const EVALUER_TEST_FINAL: bool = true;
+
 const T_PANIER: usize = 64;
-const NB_PANIER: usize = 28_125;
+const NB_EPOQUES: usize = 77;
+const NB_LOTS_PAR_EPOQUE: usize = NB_APPRENTISSAGE.div_ceil(T_PANIER);
 
 const GRAINE_INITIALISATION: u64 = 42;
 const GRAINE_ECHANTILLONNAGE: u64 = 43;
@@ -313,13 +324,21 @@ fn sigmoid(valeur: f64) -> f64 {
     }
 }
 
-fn taux_apprentissage(mise_a_jour: usize) -> f64 {
-    if mise_a_jour < 9_380 {
+fn taux_apprentissage(epoque: usize) -> f64 {
+    if epoque < 11 {
         0.5
-    } else if mise_a_jour < 18_750 {
+    } else if epoque < 22 {
         0.2
-    } else {
+    } else if epoque < 33 {
         0.1
+    } else if epoque < 44 {
+        0.05
+    } else if epoque < 55 {
+        0.02
+    } else if epoque < 66 {
+        0.01
+    } else {
+        0.005
     }
 }
 
@@ -398,7 +417,7 @@ impl EspaceTravail {
 }
 
 fn entrainer(reseau: &mut Reseau, donnees: &Dataset) {
-    assert_eq!(donnees.len(), NB_ENTRAINEMENT);
+    assert_eq!(donnees.len(), NB_DONNEES_ENTRAINEMENT);
 
     let nombre_threads = rayon::current_num_threads().clamp(1, T_PANIER);
     let mut espaces = (0..nombre_threads)
@@ -406,64 +425,81 @@ fn entrainer(reseau: &mut Reseau, donnees: &Dataset) {
         .collect::<Vec<_>>();
 
     let mut gradient_total = Gradient::nouveau();
-    let mut panier = vec![0_usize; T_PANIER];
+    let mut indices = (0..NB_APPRENTISSAGE).collect::<Vec<_>>();
     let mut generateur = StdRng::seed_from_u64(GRAINE_ECHANTILLONNAGE);
-    let mut dernier_pourcentage = usize::MAX;
 
     println!(
         "entrainement | architecture {T_IMAGE} -> {T_CACHEE} -> {T_SORTIE} | \
-sigmoid + MSE | Xavier | lots {T_PANIER} | mises a jour {NB_PANIER} | \
-lr 0.5 -> 0.2 -> 0.1 | threads {nombre_threads}"
+sigmoid + MSE | Xavier | lots {T_PANIER} | epoques {NB_EPOQUES} | \
+{NB_LOTS_PAR_EPOQUE} lots/epoque | lr 0.5 -> 0.2 -> 0.1 -> 0.05 -> 0.02 | \
+threads {nombre_threads}"
     );
 
-    for mise_a_jour in 0..NB_PANIER {
-        let pourcentage = 100 * mise_a_jour / NB_PANIER;
-        let taux = taux_apprentissage(mise_a_jour);
+    for epoque in 0..NB_EPOQUES {
+        indices.shuffle(&mut generateur);
 
-        if matches!(mise_a_jour, 0 | 9_380 | 18_750) {
+        let taux = taux_apprentissage(epoque);
+        let numero_epoque = epoque + 1;
+
+        if matches!(numero_epoque, 1 | 12 | 23 | 34 | 45) {
             println!("taux d'apprentissage = {taux}");
         }
 
-        if pourcentage != dernier_pourcentage {
-            println!("Apprentissage = {pourcentage} %");
-            dernier_pourcentage = pourcentage;
+        for panier in indices.chunks(T_PANIER) {
+            let nombre_espaces = espaces.len();
+            let reseau_lecture: &Reseau = reseau;
+
+            espaces
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(numero_espace, espace)| {
+                    espace.gradient.mettre_a_zero();
+
+                    let debut = numero_espace * panier.len() / nombre_espaces;
+                    let fin = (numero_espace + 1) * panier.len() / nombre_espaces;
+
+                    for &index in &panier[debut..fin] {
+                        reseau_lecture.accumuler_gradient(
+                            donnees.image(index),
+                            donnees.etiquette(index),
+                            espace,
+                        );
+                    }
+                });
+
+            gradient_total.mettre_a_zero();
+
+            for espace in &espaces {
+                gradient_total.ajouter(&espace.gradient);
+            }
+
+            reseau.appliquer_gradient(&gradient_total, panier.len(), taux);
         }
 
-        for index in &mut panier {
-            *index = generateur.random_range(0..NB_ENTRAINEMENT);
+        let pourcentage = 100 * numero_epoque / NB_EPOQUES;
+        println!(
+            "epoque {numero_epoque:>2}/{NB_EPOQUES} | \
+apprentissage {pourcentage:>3}% | taux {taux}"
+        );
+
+        if CHECKPOINTS_EPOQUES.contains(&numero_epoque) {
+            let apprentissage = evaluer(
+                reseau,
+                donnees,
+                0..NB_APPRENTISSAGE,
+            );
+
+            apprentissage.afficher("apprentissage");
+
+            let validation = evaluer(
+                reseau,
+                donnees,
+                NB_APPRENTISSAGE..NB_DONNEES_ENTRAINEMENT,
+            );
+
+            validation.afficher("validation");
         }
-
-        let nombre_espaces = espaces.len();
-        let reseau_lecture: &Reseau = reseau;
-
-        espaces
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(numero_espace, espace)| {
-                espace.gradient.mettre_a_zero();
-
-                let debut = numero_espace * panier.len() / nombre_espaces;
-                let fin = (numero_espace + 1) * panier.len() / nombre_espaces;
-
-                for &index in &panier[debut..fin] {
-                    reseau_lecture.accumuler_gradient(
-                        donnees.image(index),
-                        donnees.etiquette(index),
-                        espace,
-                    );
-                }
-            });
-
-        gradient_total.mettre_a_zero();
-
-        for espace in &espaces {
-            gradient_total.ajouter(&espace.gradient);
-        }
-
-        reseau.appliquer_gradient(&gradient_total, panier.len(), taux);
     }
-
-    println!("Apprentissage = 100 %");
 }
 
 fn classe_predite(sorties: &[f64]) -> usize {
@@ -485,8 +521,33 @@ fn erreur_quadratique(sorties: &[f64], cible: usize) -> f64 {
         .sum::<f64>()
 }
 
-fn evaluer(reseau: &Reseau, donnees: &Dataset) -> (f64, usize) {
-    let (perte_totale, correctes) = (0..donnees.len())
+#[derive(Clone, Copy)]
+struct Metriques {
+    perte: f64,
+    correctes: usize,
+    nombre: usize,
+}
+
+impl Metriques {
+    fn exactitude(self) -> f64 {
+        self.correctes as f64 / self.nombre as f64
+    }
+
+    fn afficher(self, nom: &str) {
+        println!(
+            "{nom} | perte {:.6} | exactitude {:.2}% | {}/{}",
+            self.perte,
+            100.0 * self.exactitude(),
+            self.correctes,
+            self.nombre,
+        );
+    }
+}
+
+fn evaluer(reseau: &Reseau, donnees: &Dataset, intervalle: Range<usize>) -> Metriques {
+    let nombre = intervalle.end - intervalle.start;
+
+    let (perte_totale, correctes) = intervalle
         .into_par_iter()
         .map_init(CachePropagation::nouveau, |cache, index| {
             reseau.propagation(donnees.image(index), cache);
@@ -502,49 +563,68 @@ fn evaluer(reseau: &Reseau, donnees: &Dataset) -> (f64, usize) {
             |gauche, droite| (gauche.0 + droite.0, gauche.1 + droite.1),
         );
 
-    (perte_totale / donnees.len() as f64, correctes)
+    Metriques {
+        perte: perte_totale / nombre as f64,
+        correctes,
+        nombre,
+    }
 }
 
 fn main() -> io::Result<()> {
     let debut_total = Instant::now();
 
+    assert_eq!(NB_APPRENTISSAGE + NB_VALIDATION, NB_DONNEES_ENTRAINEMENT);
+
+    // Chargement des 60 000 images :
+    // - 55 000 pour l'apprentissage ;
+    // - 5 000 pour la validation.
     let debut_chargement = Instant::now();
 
     let entrainement = Dataset::charger(
         FICHIER_IMAGES_ENTRAINEMENT,
         FICHIER_ETIQUETTES_ENTRAINEMENT,
-        NB_ENTRAINEMENT,
+        NB_DONNEES_ENTRAINEMENT,
     )?;
 
-    let test = Dataset::charger(FICHIER_IMAGES_TEST, FICHIER_ETIQUETTES_TEST, NB_TEST)?;
-
     println!(
-        "MNIST charge et valide en {:.3}s",
+        "MNIST d'apprentissage chargé et validé en {:.3}s",
         debut_chargement.elapsed().as_secs_f64()
     );
 
+    // Création et entraînement du réseau.
     let mut reseau = Reseau::xavier(GRAINE_INITIALISATION);
 
     let debut_entrainement = Instant::now();
+
     entrainer(&mut reseau, &entrainement);
+
     println!(
-        "entrainement termine en {:.3}s",
+        "entraînement terminé en {:.3}s",
         debut_entrainement.elapsed().as_secs_f64()
     );
 
-    let debut_test = Instant::now();
-    let (perte, correctes) = evaluer(&reseau, &test);
+    // Le test n'est évalué que pour la configuration finale.
+    if EVALUER_TEST_FINAL {
+        let debut_test = Instant::now();
 
-    println!(
-        "test | perte {:.6} | exactitude {:.2}% | {correctes}/{NB_TEST}",
-        perte,
-        100.0 * correctes as f64 / NB_TEST as f64
-    );
-    println!("test termine en {:.3}s", debut_test.elapsed().as_secs_f64());
+        let test = Dataset::charger(FICHIER_IMAGES_TEST, FICHIER_ETIQUETTES_TEST, NB_TEST)?;
+
+        let metriques_test = evaluer(&reseau, &test, 0..NB_TEST);
+        metriques_test.afficher("test");
+
+        println!("test terminé en {:.3}s", debut_test.elapsed().as_secs_f64());
+    } else {
+        println!(
+            "jeu de test réservé : \
+             mettre EVALUER_TEST_FINAL à true uniquement \
+             pour la configuration retenue"
+        );
+    }
 
     reseau.enregistrer(FICHIER_MODELE)?;
-    println!("modele enregistre dans {FICHIER_MODELE}");
-    println!("duree totale {:.3}s", debut_total.elapsed().as_secs_f64());
+    println!("modèle enregistré dans {FICHIER_MODELE}");
+
+    println!("durée totale {:.3}s", debut_total.elapsed().as_secs_f64());
 
     Ok(())
 }
@@ -581,13 +661,17 @@ mod tests {
     }
 
     #[test]
-    fn taux_apprentissage_diminue_aux_bonnes_mises_a_jour() {
+    fn taux_apprentissage_diminue_aux_bonnes_epoques() {
         assert_eq!(taux_apprentissage(0), 0.5);
-        assert_eq!(taux_apprentissage(9_379), 0.5);
-        assert_eq!(taux_apprentissage(9_380), 0.2);
-        assert_eq!(taux_apprentissage(18_749), 0.2);
-        assert_eq!(taux_apprentissage(18_750), 0.1);
-        assert_eq!(taux_apprentissage(NB_PANIER - 1), 0.1);
+        assert_eq!(taux_apprentissage(10), 0.5);
+        assert_eq!(taux_apprentissage(11), 0.2);
+        assert_eq!(taux_apprentissage(21), 0.2);
+        assert_eq!(taux_apprentissage(22), 0.1);
+        assert_eq!(taux_apprentissage(32), 0.1);
+        assert_eq!(taux_apprentissage(33), 0.05);
+        assert_eq!(taux_apprentissage(43), 0.05);
+        assert_eq!(taux_apprentissage(44), 0.02);
+        assert_eq!(taux_apprentissage(NB_EPOQUES - 1), 0.02);
     }
 
     #[test]
